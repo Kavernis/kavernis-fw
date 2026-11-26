@@ -83,9 +83,14 @@ server answered. The CLI makes no dynamic-acquisition claim. Static requirements
 still have to be installed; if lack of carrier prevents installation, apply times
 out and reports the missing property rather than declaring success.
 
-The application layer exposes `verification_timeout` and `reload_timeout` (15 s
-each by default). Verification uses a monotonic deadline, 100 ms polling and a
-shared remaining budget for all subprocesses in one inspection. Recovery has its
+The default reload timeout and ordinary verification budget are 15 s.
+Verification polls at 100 ms intervals and shares the remaining monotonic budget
+across each inspection. When a managed STP bridge is observed configuring
+without carrier and one of its intended, attached ports is listening or learning,
+the default deadline allows two observed forward delays in addition to the base
+budget. The allowance is measured from verification start and is shared across
+bridges. Linux accepts 2–30 s per stage, giving a maximum default deadline of
+75 s. An explicit `verification_timeout` remains a hard limit. Recovery has its
 own bounded reload and verification budget. Filesystem I/O and the entire
 multi-store operation are not guaranteed to finish within those subprocess
 budgets. `status` retains its existing artifact-drift semantics; it is not a
@@ -104,10 +109,30 @@ and DHCPv4/DHCPv6/SLAAC intent retain their normal reload path. All supported
 transitions still have to pass exact runtime topology and required-static-L3
 verification before success is recorded.
 
-This implementation is unit-tested but is **not yet real-VM-validated** for
-systemd 257. In particular, exact netdev creation timing, stacked VLAN behavior,
-and bridge reconfiguration remain fail-closed pending the disposable Debian 13
-test scenarios below. A subprocess exit status alone is never convergence proof.
+### Bridge carrier and STP on Debian 13
+
+For a retained bridge, Kavernis reloads the changed `.netdev`. Networkd 257
+carries the bridge interface index into the updated definition and sends
+`IFLA_BR_STP_STATE` to that index. Member changes use the affected ports'
+`Bridge=` associations. Bridge renaming or retirement still requires the
+planned teardown. [networkd netdev reload](https://github.com/systemd/systemd/blob/v257/src/network/netdev/netdev.c#L1040-L1105) · [networkd bridge update](https://github.com/systemd/systemd/blob/v257/src/network/netdev/bridge.c#L116-L159)
+
+Linux counts forwarding ports when selecting bridge carrier. With kernel STP,
+a freshly enabled port can spend the forward delay in listening and again in
+learning, typically 15 s each. A retained forwarding port can keep the bridge
+up while another port joins. Under the generated carrier policy, networkd
+can drop static configuration on carrier loss. On regain it re-evaluates the
+link and requests static configuration again on configuring/configured links.
+IPv6 DAD can add time after carrier returns. [Linux bridge timers](https://docs.kernel.org/networking/bridge.html#bridge-netlink-attributes) · [Linux carrier selection](https://github.com/torvalds/linux/blob/v6.12/net/bridge/br_stp.c#L435-L479) · [networkd carrier handlers](https://github.com/systemd/systemd/blob/v257.13/src/network/networkd-link.c#L1631-L1710)
+
+Version 257 supports `ConfigureWithoutCarrier=` and `IgnoreCarrierLoss=`.
+The former permits initial configuration without carrier and implicitly enables
+the latter unless overridden. The latter retains configuration across loss
+and accepts a finite grace period. Neither supplies forwarding or completes
+IPv6 DAD. The v257 manual describes dynamic configuration and DAD as potential
+blockers to reaching `configured` without carrier. Kavernis keeps the existing
+carrier and DAD policy and verifies kernel address readiness, networkd ownership,
+setup state, and the static route. [systemd.network v257](https://github.com/systemd/systemd/blob/v257/man/systemd.network.xml#L1093-L1145)
 
 Deleting a bridge detaches but never deletes its physical members. Changing a
 VLAN parent or tag affects only that VLAN identity; unrelated managed VLANs are
@@ -238,16 +263,21 @@ sudo touch /run/kavernis-disposable-networkd-test-vm
 sudo env KAVERNIS_DISPOSABLE_NETWORKD_VM=1 .venv/bin/pytest -q tests/integration/test_networkd_vm.py -rs
 ```
 
-The test also requires root and VM detection. It creates only named test devices,
-uses temporary YAML/Git/SQLite paths and `/run/systemd/network` artifacts, and
-checks initial activation, static address update, desired-state rollback, VLAN
-tag/parent recreation, bridge membership/STP changes, virtual deletion,
-preservation of an unrelated VLAN, and recovery at two points in the VLAN
-lifecycle sequence. Cleanup is limited to fixture-created objects. It has not
-been executed in this environment. Normal `pytest` skips both opt-in integrations.
-Real networkd reconfiguration, timing under load, dynamic-policy acceptance and
-remote connectivity remain unvalidated operational assumptions until these
-tests and broader disposable-host scenarios run successfully.
+Each test starts with its own applied baseline, veth pairs and temporary
+YAML/Git/SQLite paths. Select cases with pytest node IDs or `-k`. The
+`stp-only` and `stp-and-membership` cases check that the bridge and VLAN
+indices survive apply. The cold-start case exercises initial STP convergence.
+VLAN replacement, bridge membership, removal and injected recovery failures
+also run independently. The VLAN recovery cases deliberately delete the target
+VLAN before a forced failure or replace it then force verification to fail.
+The bridge recovery case forces a precommit failure after verifying the new
+STP state and membership, then checks the original bridge index and receipt.
+The previous Debian 13 run reached the combined STP/member update, timed out
+with missing static L3, and reported verified restoration of the old state.
+The revised scenarios require a new disposable-VM run. To distinguish carrier
+timing from a persistent configuration error, capture timestamped link events
+and `bridge -j -d link show` during the transition. Post-recovery observations
+describe the restored baseline.
 
 Recovery has separate real-networkd scenarios. Run them only on that same kind
 of disposable VM:

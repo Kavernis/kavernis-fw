@@ -733,3 +733,68 @@ def test_recovery_before_reload_refreshes_deleted_vlan_definition_only(
         ["ip", "-j", "-d", "link", "show", "dev", "vlan100"],
         ["networkctl", "reload"],
     ]
+
+
+def test_stp_and_new_port_recover_through_reload_on_the_existing_bridge(
+    tmp_path, monkeypatch
+):
+    from kavernis.backends import networkd
+    from kavernis.core.network_transition import draft_transition
+
+    ports = tuple(
+        NetworkDevice(id, name, PhysicalSettings())
+        for id, name in (("old-port", "eth0"), ("new-port", "eth1"), ("mgmt", "eth2"))
+    )
+    old = NetworkModel(
+        (*ports, NetworkDevice("bridge", "br0", BridgeSettings(("old-port",), False))),
+        (),
+    )
+    new = NetworkModel(
+        (
+            *ports,
+            NetworkDevice(
+                "bridge", "br0", BridgeSettings(("old-port", "new-port"), True)
+            ),
+        ),
+        (),
+    )
+    baseline = networkd.generate(old)
+    target = networkd.generate(new)
+    for name, content in baseline.files.items():
+        path = tmp_path / name
+        path.write_text(content)
+        path.chmod(0o644)
+    stable = {
+        name: (tmp_path / name).stat().st_ino
+        for name in baseline.files
+        if baseline.files[name] == target.files[name]
+    }
+    assert set(baseline.files) - stable.keys() == {
+        "10-kavernis-bridge.netdev",
+        "10-kavernis-new-port.network",
+    }
+    reloads = []
+
+    def run(args, **kwargs):
+        assert args == ["networkctl", "reload"]
+        loaded = {name: (tmp_path / name).read_text() for name in baseline.files}
+        reloads.append(loaded)
+        assert all(
+            (tmp_path / name).stat().st_ino == inode for name, inode in stable.items()
+        )
+        return subprocess.CompletedProcess(args, 0)
+
+    def fail_verification():
+        raise RuntimeError("injected verification failure")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="injected verification failure"):
+        networkd.apply(
+            target,
+            tmp_path,
+            model=new,
+            transition_plan=draft_transition(old, new),
+            verify=fail_verification,
+            record=lambda: pytest.fail("unverified apply recorded"),
+        )
+    assert reloads == [target.files, baseline.files]

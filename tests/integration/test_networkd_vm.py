@@ -3,9 +3,10 @@
 Never enable on a developer workstation or an administered router.
 """
 
-import copy
+import json
 import os
 import subprocess
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -19,9 +20,8 @@ def command(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True, timeout=20)
 
 
-def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
+@pytest.fixture
+def vm_network(tmp_path, request):
     marker = Path("/run/kavernis-disposable-networkd-test-vm")
     if os.environ.get("KAVERNIS_DISPOSABLE_NETWORKD_VM") != "1" or not marker.exists():
         pytest.skip("requires explicitly designated disposable systemd-networkd VM")
@@ -66,7 +66,10 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
                 "id": "test-bridge",
                 "name": "kv-test-br",
                 "type": "bridge",
-                "bridge": {"members": ["test-vlan"], "stp": False},
+                "bridge": {
+                    "members": ["test-vlan"],
+                    "stp": getattr(request, "param", False),
+                },
             },
         ],
     }
@@ -116,193 +119,238 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         "kv-test-new",
     ):
         assert f'"{name}"' not in existing
-    command(
-        "ip", "link", "add", "kv-test-a", "type", "veth", "peer", "name", "kv-test-peer"
-    )
-    command(
-        "ip",
-        "link",
-        "add",
-        "kv-test-c",
-        "type",
-        "veth",
-        "peer",
-        "name",
-        "kv-test-cpeer",
-    )
-    command(
-        "ip",
-        "link",
-        "add",
-        "kv-test-d",
-        "type",
-        "veth",
-        "peer",
-        "name",
-        "kv-test-dpeer",
-    )
-    candidate = None
-    try:
-        command("ip", "link", "set", "kv-test-peer", "up")
-        command("ip", "link", "set", "kv-test-cpeer", "up")
-        command("ip", "link", "set", "kv-test-dpeer", "up")
-        candidate = state.apply()
-        first = state.store.get_domain_state("network").revision
-        interfaces["interfaces"][0]["ipv4"]["address"] = "192.0.3.1/24"
-        state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
+
+    def clean_networkd():
+        for device in devices["devices"]:
+            stem = f"10-kavernis-{device['id']}"
+            (native / f"{stem}.network").unlink(missing_ok=True)
+            if device["type"] in {"vlan", "bridge"}:
+                (native / f"{stem}.netdev").unlink(missing_ok=True)
+        command("networkctl", "reload")
+
+    def clean_bridge():
+        if any(
+            link["ifname"] == "kv-test-br"
+            for link in json.loads(command("ip", "-j", "link", "show").stdout)
+        ):
+            command("ip", "link", "delete", "kv-test-br")
+
+    with ExitStack() as cleanup:
+        for name, peer in (
+            ("kv-test-a", "kv-test-peer"),
+            ("kv-test-c", "kv-test-cpeer"),
+            ("kv-test-d", "kv-test-dpeer"),
+        ):
+            command("ip", "link", "add", name, "type", "veth", "peer", "name", peer)
+            cleanup.callback(command, "ip", "link", "delete", name)
+            command("ip", "link", "set", peer, "up")
+        cleanup.callback(clean_bridge)
+        cleanup.callback(clean_networkd)
         state.apply()
-        state.rollback(first)
+        yield state
 
-        # Failure after native deletion but before loading target definitions
-        # must reconstruct the former topology and retain the old receipt.
-        previous_applied = state.store.get_domain_state("network")
-        assert previous_applied is not None
-        devices["devices"][3]["vlan"]["tag"] = 40
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        original_lifecycle = networkd.NativeNetworkdOperations.execute_lifecycle
 
-        def fail_after_lifecycle(self, plan, model, progress):
-            original_lifecycle(self, plan, model, progress)
-            assert progress.deleted_names == {"kv-test-vlan"}
-            raise RuntimeError("injected failure after native lifecycle")
+def devices_by_id(state):
+    document = yaml.safe_load(state.paths.devices_path.read_text())
+    return {device["id"]: device for device in document["devices"]}
 
-        with monkeypatch.context() as context:
-            context.setattr(
-                networkd.NativeNetworkdOperations,
-                "execute_lifecycle",
-                fail_after_lifecycle,
-            )
-            with pytest.raises(RuntimeError, match="after native lifecycle"):
-                state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-vlan"].vlan_id == 30
-        assert observed["kv-test-vlan"].master == "kv-test-br"
-        assert state.store.get_domain_state("network") == previous_applied
 
-        # A candidate which was recreated but fails convergence is likewise
-        # recovered before the successful receipt can advance.
+def write_devices(state, devices):
+    state.paths.devices_path.write_text(
+        yaml.safe_dump({"version": 2, "devices": list(devices.values())})
+    )
+
+
+def observed_links(state):
+    return {link.name: link for link in state.inspector.inspect(10).links}
+
+
+def ifindex(name):
+    (link,) = json.loads(command("ip", "-j", "link", "show", "dev", name).stdout)
+    return link["ifindex"]
+
+
+def test_static_update_and_rollback(vm_network):
+    state = vm_network
+    first = state.store.get_domain_state("network").revision
+    interfaces = yaml.safe_load(state.paths.interfaces_path.read_text())
+    interfaces["interfaces"][0]["ipv4"]["address"] = "192.0.3.1/24"
+    state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
+    state.apply()
+    state.rollback(first)
+    assert "192.0.2.1/24" in observed_links(state)["kv-test-br"].addresses
+
+
+def test_vlan_replacement_rename_and_rollback(vm_network):
+    state = vm_network
+    first = state.store.get_domain_state("network").revision
+    other_index = ifindex("kv-test-other")
+    devices = devices_by_id(state)
+    vlan = devices["test-vlan"]
+    vlan["vlan"]["tag"] = 40
+    write_devices(state, devices)
+    state.apply()
+    assert observed_links(state)["kv-test-vlan"].vlan_id == 40
+
+    vlan["vlan"]["parent"] = "test-nic-two"
+    write_devices(state, devices)
+    state.apply()
+    assert observed_links(state)["kv-test-vlan"].parent == "kv-test-c"
+
+    vlan["name"] = "kv-test-renamed"
+    write_devices(state, devices)
+    state.apply()
+    links = observed_links(state)
+    assert "kv-test-vlan" not in links
+    assert links["kv-test-renamed"].master == "kv-test-br"
+
+    state.rollback(first)
+    links = observed_links(state)
+    assert "kv-test-renamed" not in links
+    assert links["kv-test-vlan"].vlan_id == 30
+    assert links["kv-test-vlan"].parent == "kv-test-a"
+    assert links["kv-test-vlan"].master == "kv-test-br"
+    assert ifindex("kv-test-other") == other_index
+
+
+def test_bridge_membership(vm_network):
+    state = vm_network
+    devices = devices_by_id(state)
+    members = devices["test-bridge"]["bridge"]["members"]
+    bridge_index = ifindex("kv-test-br")
+    members.append("test-nic-three")
+    write_devices(state, devices)
+    state.apply()
+    assert observed_links(state)["kv-test-d"].master == "kv-test-br"
+    members.remove("test-nic-three")
+    write_devices(state, devices)
+    state.apply()
+    assert observed_links(state)["kv-test-d"].master is None
+    assert ifindex("kv-test-br") == bridge_index
+
+
+@pytest.mark.parametrize(
+    "add_port", [False, True], ids=["stp-only", "stp-and-membership"]
+)
+def test_bridge_stp_in_place(vm_network, add_port):
+    state = vm_network
+    first = state.store.get_domain_state("network").revision
+    indices = {
+        name: ifindex(name) for name in ("kv-test-br", "kv-test-vlan", "kv-test-other")
+    }
+    devices = devices_by_id(state)
+    bridge = devices["test-bridge"]["bridge"]
+    bridge["stp"] = True
+    if add_port:
+        bridge["members"].append("test-nic-three")
+    write_devices(state, devices)
+    state.apply()  # Verifies both addresses, the route and networkd setup.
+    links = observed_links(state)
+    assert links["kv-test-br"].stp is True
+    assert links["kv-test-d"].master == ("kv-test-br" if add_port else None)
+    assert links["kv-test-vlan"].master == "kv-test-br"
+    assert {name: ifindex(name) for name in indices} == indices
+    state.rollback(first)
+    assert observed_links(state)["kv-test-br"].stp is False
+    assert ifindex("kv-test-br") == indices["kv-test-br"]
+
+
+@pytest.mark.parametrize("vm_network", [True], indirect=True, ids=["cold-start"])
+def test_bridge_stp_initial_activation(vm_network):
+    bridge = observed_links(vm_network)["kv-test-br"]
+    assert bridge.stp is True
+    assert bridge.setup_state == "configured"
+
+
+@pytest.mark.parametrize(
+    "after_reload", [False, True], ids=["after-delete", "after-recreation"]
+)
+def test_vlan_recovery(vm_network, monkeypatch, after_reload):
+    state = vm_network
+    previous = state.store.get_domain_state("network")
+    devices = devices_by_id(state)
+    devices["test-vlan"]["vlan"]["tag"] = 40
+    write_devices(state, devices)
+    if after_reload:
         original_verify = network_core.verify_runtime
 
-        def fail_after_recreation(model, *args, **kwargs):
+        def fail_candidate(model, *args, **kwargs):
             original_verify(model, *args, **kwargs)
-            observed = {link.name: link for link in state.inspector.inspect(10).links}
-            if observed["kv-test-vlan"].vlan_id == 40:
+            if observed_links(state)["kv-test-vlan"].vlan_id == 40:
                 raise RuntimeError("injected failure after VLAN recreation")
 
-        with monkeypatch.context() as context:
-            context.setattr(network_core, "verify_runtime", fail_after_recreation)
-            with pytest.raises(RuntimeError, match="after VLAN recreation"):
-                state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-vlan"].vlan_id == 30
-        assert state.store.get_domain_state("network") == previous_applied
+        monkeypatch.setattr(network_core, "verify_runtime", fail_candidate)
+    else:
+        original_lifecycle = networkd.NativeNetworkdOperations.execute_lifecycle
 
-        # VLAN tag recreation removes the old identity while leaving the
-        # independently managed VLAN untouched.
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-vlan"].vlan_id == 40
-        assert observed["kv-test-other"].vlan_id == 200
+        def fail_after_delete(self, plan, model, progress):
+            original_lifecycle(self, plan, model, progress)
+            assert progress.deleted_names == {"kv-test-vlan"}
+            raise RuntimeError("injected failure after VLAN deletion")
 
-        # Parent replacement and bridge recreation are both live operations.
-        devices["devices"][3]["vlan"]["parent"] = "test-nic-two"
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-vlan"].parent == "kv-test-c"
-        assert observed["kv-test-other"].parent == "kv-test-a"
-
-        devices["devices"][5]["bridge"]["members"].append("test-nic-three")
-        devices["devices"][5]["bridge"]["stp"] = True
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-br"].stp is True
-        assert observed["kv-test-d"].master == "kv-test-br"
-
-        devices["devices"][5]["bridge"]["members"].remove("test-nic-three")
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-d"].master is None
-
-        # Renaming is a virtual-device replacement. The prior Linux identity
-        # must disappear while the ID-based bridge membership survives.
-        devices["devices"][3]["name"] = "kv-test-renamed"
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert "kv-test-vlan" not in observed
-        assert observed["kv-test-renamed"].vlan_id == 40
-        assert observed["kv-test-renamed"].master == "kv-test-br"
-
-        # Roll back a structural change through desired-state history, never by
-        # restoring old native artifacts. This recreates the old VLAN/bridge.
-        state.rollback(first)
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert "kv-test-renamed" not in observed
-        assert observed["kv-test-vlan"].vlan_id == 30
-        assert observed["kv-test-vlan"].parent == "kv-test-a"
-        assert observed["kv-test-vlan"].master == "kv-test-br"
-        assert observed["kv-test-br"].stp is False
-        devices = yaml.safe_load(state.paths.devices_path.read_text())
-        interfaces = yaml.safe_load(state.paths.interfaces_path.read_text())
-        recreated = copy.deepcopy(devices["devices"][3])
-
-        # Retire the bridge and its dependent VLAN without deleting physical or
-        # unrelated virtual devices.
-        devices["devices"] = [
-            devices["devices"][0],
-            devices["devices"][1],
-            devices["devices"][2],
-            devices["devices"][4],
-        ]
-        state.paths.routing_path.unlink()
-        interfaces["interfaces"] = []
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert "kv-test-vlan" not in observed
-        assert "kv-test-br" not in observed
-        assert "kv-test-a" in observed
-        assert observed["kv-test-other"].vlan_id == 200
-
-        # A retired virtual device can be recreated under its immutable ID.
-        recreated["name"] = "kv-test-new"
-        recreated["vlan"] = {"parent": "test-nic-two", "tag": 101}
-        devices["devices"].append(recreated)
-        state.paths.devices_path.write_text(yaml.safe_dump(devices))
-        state.apply()
-        observed = {link.name: link for link in state.inspector.inspect(10).links}
-        assert observed["kv-test-new"].vlan_id == 101
-        assert observed["kv-test-new"].parent == "kv-test-c"
-    finally:
-        # Files may have been installed even if first apply failed. Exact fixture
-        # names are known independently of whether apply returned a candidate.
-        filenames = (
-            candidate.files
-            if candidate
-            else {
-                "10-kavernis-test-nic.network",
-                "10-kavernis-test-nic-two.network",
-                "10-kavernis-test-nic-three.network",
-                "10-kavernis-test-vlan.network",
-                "10-kavernis-test-vlan.netdev",
-                "10-kavernis-test-unrelated.network",
-                "10-kavernis-test-unrelated.netdev",
-                "10-kavernis-test-bridge.network",
-                "10-kavernis-test-bridge.netdev",
-            }
+        monkeypatch.setattr(
+            networkd.NativeNetworkdOperations, "execute_lifecycle", fail_after_delete
         )
-        for filename in filenames:
-            (native / filename).unlink(missing_ok=True)
-        command("networkctl", "reload")
-        command("ip", "link", "delete", "kv-test-a")
-        command("ip", "link", "delete", "kv-test-c")
-        command("ip", "link", "delete", "kv-test-d")
-        result = subprocess.run(
-            ["ip", "link", "show", "kv-test-br"], capture_output=True, timeout=3
-        )
-        if result.returncode == 0:
-            command("ip", "link", "delete", "kv-test-br")
+    with pytest.raises(RuntimeError, match="injected failure") as error:
+        state.apply()
+    assert "required static runtime restoration verified" in " ".join(
+        error.value.__notes__
+    )
+    vlan = observed_links(state)["kv-test-vlan"]
+    assert vlan.vlan_id == 30 and vlan.master == "kv-test-br"
+    assert state.store.get_domain_state("network") == previous
+
+
+def test_virtual_removal_and_recreation(vm_network):
+    state = vm_network
+    devices = devices_by_id(state)
+    vlan = devices.pop("test-vlan")
+    del devices["test-bridge"]
+    state.paths.routing_path.unlink()
+    state.paths.interfaces_path.write_text(
+        yaml.safe_dump({"version": 2, "interfaces": []})
+    )
+    write_devices(state, devices)
+    state.apply()
+    links = observed_links(state)
+    assert "kv-test-vlan" not in links and "kv-test-br" not in links
+    assert "kv-test-a" in links and links["kv-test-other"].vlan_id == 200
+
+    vlan.update(name="kv-test-new", vlan={"parent": "test-nic-two", "tag": 101})
+    devices["test-vlan"] = vlan
+    write_devices(state, devices)
+    state.apply()
+    link = observed_links(state)["kv-test-new"]
+    assert link.vlan_id == 101 and link.parent == "kv-test-c"
+
+
+def test_bridge_stp_recovery(vm_network, monkeypatch):
+    state = vm_network
+    previous = state.store.get_domain_state("network")
+    bridge_index = ifindex("kv-test-br")
+    devices = devices_by_id(state)
+    devices["test-bridge"]["bridge"].update(
+        stp=True, members=["test-vlan", "test-nic-three"]
+    )
+    write_devices(state, devices)
+
+    def fail_before_commit():
+        links = observed_links(state)
+        assert links["kv-test-br"].stp is True
+        assert links["kv-test-d"].master == "kv-test-br"
+        raise RuntimeError("injected bridge precommit failure")
+
+    monkeypatch.setattr(state.store, "_before_success_commit", fail_before_commit)
+    with pytest.raises(
+        RuntimeError, match="injected bridge precommit failure"
+    ) as error:
+        state.apply()
+    assert "required static runtime restoration verified" in " ".join(
+        error.value.__notes__
+    )
+    links = observed_links(state)
+    assert links["kv-test-br"].stp is False
+    assert links["kv-test-vlan"].master == "kv-test-br"
+    assert links["kv-test-d"].master is None
+    assert ifindex("kv-test-br") == bridge_index
+    assert state.store.get_domain_state("network") == previous

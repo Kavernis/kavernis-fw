@@ -12,6 +12,7 @@ from math import isfinite
 from pathlib import Path
 
 from kavernis.backends.network_runtime import (
+    DEFAULT_VERIFICATION_TIMEOUT,
     LinuxNetworkRuntimeInspector,
     NetworkRuntimeInspector,
     RuntimeVerificationError,
@@ -108,15 +109,21 @@ class NetworkStateService:
         store: StateStore | None = None,
         inspector: NetworkRuntimeInspector | None = None,
         backend: NetworkBackend | None = None,
-        verification_timeout: float = 15.0,
+        verification_timeout: float | None = None,
         reload_timeout: float = 15.0,
     ) -> None:
+        inspection_timeout = (
+            DEFAULT_VERIFICATION_TIMEOUT
+            if verification_timeout is None
+            else verification_timeout
+        )
         if not all(
             isfinite(value) and value > 0
-            for value in (verification_timeout, reload_timeout)
+            for value in (inspection_timeout, reload_timeout)
         ):
             raise ValueError("network timeouts must be positive")
         self.inspector = inspector or LinuxNetworkRuntimeInspector()
+        self._inspection_timeout = inspection_timeout
         self.verification_timeout = verification_timeout
         self.reload_timeout = reload_timeout
         self.paths = paths
@@ -314,7 +321,9 @@ class NetworkStateService:
                 "cannot safely retire it through reload"
             )
         transition_plan = plan_transition(
-            previous, model, self.inspector.inspect(self.verification_timeout)
+            previous,
+            model,
+            self.inspector.inspect(self._inspection_timeout),
         )
         return previous, transition_plan
 
@@ -350,7 +359,9 @@ class NetworkStateService:
                 "cannot safely construct a structural plan"
             )
         return candidate, plan_transition(
-            previous, model, self.inspector.inspect(self.verification_timeout)
+            previous,
+            model,
+            self.inspector.inspect(self._inspection_timeout),
         )
 
     def _activate(

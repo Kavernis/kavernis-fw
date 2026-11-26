@@ -5,6 +5,7 @@ only explicitly expected static properties and retired static values are checked
 """
 
 import json
+import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -17,6 +18,8 @@ from typing import Any, Protocol
 from kavernis.models.device import BridgeSettings, VLANSettings
 from kavernis.models.interface import IPv4AddressMode, IPv6AddressMode
 from kavernis.models.network import NetworkModel
+
+DEFAULT_VERIFICATION_TIMEOUT = 15.0
 
 
 class RuntimeVerificationError(RuntimeError):
@@ -37,6 +40,9 @@ class RuntimeLink:
     dropins: tuple[str, ...] = ()
     dynamic_addresses: frozenset[str] = frozenset()
     configured_static_addresses: frozenset[str] = frozenset()
+    carrier: bool | None = None
+    bridge_forward_delay: float | None = None  # Seconds per STP stage
+    bridge_port_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,13 @@ def parse_snapshot(
                 master=item.get("master"),
                 stp=bool(data["stp_state"]) if "stp_state" in data else None,
                 addresses=assigned.get(item["ifindex"], frozenset()),
+                carrier="LOWER_UP" in item["flags"] if "flags" in item else None,
+                bridge_forward_delay=data["forward_delay"] / os.sysconf("SC_CLK_TCK")
+                if info.get("info_kind") == "bridge" and "forward_delay" in data
+                else None,
+                bridge_port_state=info.get("info_slave_data", {}).get("state")
+                if info.get("info_slave_kind") == "bridge"
+                else None,
                 network_file=network.get("NetworkFile"),
                 setup_state=network.get("AdministrativeState"),
                 dropins=tuple(network.get("NetworkFileDropins", [])),
@@ -406,7 +419,23 @@ def convergence_issues(
             {"configured", "configuring"} if device.id in dynamic else {"configured"}
         )
         if link.setup_state not in accepted:
-            issues.append(f"device {device.name}: networkd setup {link.setup_state}")
+            detail = f"device {device.name}: networkd setup {link.setup_state}"
+            if isinstance(device.settings, BridgeSettings) and device.settings.stp:
+                ports = ", ".join(
+                    f"{port.name}={port.bridge_port_state or 'unknown'}"
+                    for port in snapshot.links
+                    if port.master == device.name
+                )
+                delay = (
+                    "unknown"
+                    if link.bridge_forward_delay is None
+                    else f"{link.bridge_forward_delay:g}s"
+                )
+                detail += (
+                    f" (carrier={link.carrier}, forward delay={delay}, "
+                    f"ports: {ports or 'none'})"
+                )
+            issues.append(detail)
     for name, address in sorted(static_addresses(model)):
         if name not in links or address not in links[name].addresses:
             issues.append(f"device {name}: missing static address {address}")
@@ -447,27 +476,60 @@ def convergence_issues(
     return issues
 
 
+def _stp_wait(model: NetworkModel, snapshot: NetworkRuntimeSnapshot) -> float:
+    """Allow the two timed STP stages on a managed bridge awaiting carrier."""
+    links = {link.name: link for link in snapshot.links}
+    names = {device.id: device.name for device in model.devices}
+    delay = 0.0
+    for device in model.devices:
+        if not isinstance(device.settings, BridgeSettings) or not device.settings.stp:
+            continue
+        bridge = links.get(device.name)
+        if (
+            not bridge
+            or bridge.kind != "bridge"
+            or not bridge.stp
+            or bridge.carrier is not False
+            or bridge.setup_state != "configuring"
+            or bridge.bridge_forward_delay is None
+            or not 2 <= bridge.bridge_forward_delay <= 30
+        ):
+            continue
+        if any(
+            (port := links.get(names[member])) is not None
+            and port.master == device.name
+            and port.bridge_port_state in ("listening", "learning")
+            for member in device.settings.members
+        ):
+            delay = max(delay, 2 * bridge.bridge_forward_delay)
+    return delay
+
+
 def verify_runtime(
     model: NetworkModel,
     inspector: NetworkRuntimeInspector,
     directory: Path,
     previous: NetworkModel | None = None,
     *,
-    timeout: float = 15.0,
+    timeout: float | None = None,
     interval: float = 0.1,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Verify activation/static intent, never DHCP/SLAAC acquisition or reachability."""
-    if not all(isfinite(value) and value > 0 for value in (timeout, interval)):
+    budget = DEFAULT_VERIFICATION_TIMEOUT if timeout is None else timeout
+    if not all(isfinite(value) and value > 0 for value in (budget, interval)):
         raise ValueError("verification timeout and interval must be positive")
-    deadline = clock() + timeout
+    base_deadline = clock() + budget
+    deadline = base_deadline
     issues = ["no runtime snapshot obtained"]
     while (remaining := deadline - clock()) > 0:
         snapshot = inspector.inspect(remaining)
         issues = convergence_issues(model, snapshot, directory, previous)
         if not issues and clock() <= deadline:
             return
+        if timeout is None and issues and clock() < deadline:
+            deadline = max(deadline, base_deadline + _stp_wait(model, snapshot))
         sleep(min(interval, max(0, deadline - clock())))
     raise RuntimeVerificationError(
         "network convergence timed out: " + "; ".join(issues)

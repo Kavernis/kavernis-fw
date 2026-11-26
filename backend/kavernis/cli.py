@@ -166,7 +166,8 @@ def _print_candidate(
                 {
                     operation.device_name
                     for operation in transition.operations
-                    if operation.kind.value in {"detach", "delete", "create", "attach"}
+                    if operation.kind.value
+                    in {"detach", "delete", "create", "attach", "update"}
                 }
             )
             print(f"Affected kernel interfaces: {', '.join(affected)}")

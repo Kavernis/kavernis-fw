@@ -35,6 +35,7 @@ class TransitionOperationKind(StrEnum):
     DELETE = "delete"
     RELOAD = "reload"
     CREATE = "create"
+    UPDATE = "update"
     ATTACH = "attach"
     VERIFY = "verify"
 
@@ -98,6 +99,13 @@ def classify_transitions(
             kind, detail = TransitionKind.NEW, f"create/adopt {after}"
         elif after is None:
             kind, detail = TransitionKind.REMOVE, f"remove {before}"
+        elif (
+            before != after
+            and before.name == after.name
+            and isinstance(before.settings, BridgeSettings)
+            and isinstance(after.settings, BridgeSettings)
+        ):
+            kind, detail = TransitionKind.RELOAD, "update bridge settings in place"
         elif before != after:
             kind, detail = TransitionKind.REPLACE, f"change {before} to {after}"
         elif previous == desired:
@@ -167,7 +175,7 @@ def plan_transition(
     # Apply reaches this point only after every candidate identity was checked
     # against the pre-mutation snapshot. Recovery may therefore clean up only
     # names that were either applied identities or confirmed absent candidates.
-    return replace(draft, recovery_virtual_names=_recovery_names(old, new))
+    return replace(draft, recovery_virtual_names=_recovery_names(draft, old, new))
 
 
 def draft_transition(
@@ -242,7 +250,7 @@ def _structural_operations(
         and (
             identifier not in new
             or not isinstance(new[identifier].settings, BridgeSettings)
-            or _requires_bridge_recreation(device, new[identifier])
+            or device.name != new[identifier].name
         )
     }
     detached: set[str] = set()
@@ -272,8 +280,8 @@ def _structural_operations(
         )
 
     # Bridge membership is a .network association, not a bridge-netdev
-    # identity change. Apply only the changed attachments when STP/name/kind
-    # stayed stable; recreating the bridge would interrupt every member.
+    # identity change. Apply only the changed attachments on a retained bridge;
+    # STP is mutable and recreating the bridge would interrupt every member.
     for identifier, bridge in sorted(old.items()):
         candidate = new.get(identifier)
         if (
@@ -350,6 +358,15 @@ def _structural_operations(
             and isinstance(before.settings, BridgeSettings)
             and identifier not in affected_bridges
         ):
+            if before.settings.stp != bridge.settings.stp:
+                operations.append(
+                    TransitionOperation(
+                        TransitionOperationKind.UPDATE,
+                        identifier,
+                        bridge.name,
+                        "apply STP setting to the existing bridge",
+                    )
+                )
             retained_members = set(before.settings.members) - affected_vlans
         for member_id in bridge.settings.members:
             if member_id not in retained_members:
@@ -399,32 +416,16 @@ def _bridge_owner(
     )
 
 
-def _requires_bridge_recreation(
-    previous: NetworkDevice, candidate: NetworkDevice
-) -> bool:
-    """Only immutable netdev properties justify rebuilding a bridge."""
-    assert isinstance(previous.settings, BridgeSettings)
-    assert isinstance(candidate.settings, BridgeSettings)
-    return (
-        previous.name != candidate.name
-        or previous.settings.stp != candidate.settings.stp
-    )
-
-
 def _recovery_names(
-    old: dict[str, NetworkDevice], new: dict[str, NetworkDevice]
+    plan: NetworkTransitionPlan,
+    old: dict[str, NetworkDevice],
+    new: dict[str, NetworkDevice],
 ) -> tuple[str, ...]:
-    """Return confirmed affected virtual identities, bridge-first for cleanup."""
+    """Only planned retirements and creations are eligible for cleanup."""
     affected = [
-        device
-        for identifier, device in old.items()
-        if not isinstance(device.settings, PhysicalSettings)
-        and (identifier not in new or new[identifier] != device)
-    ] + [
-        device
-        for identifier, device in new.items()
-        if not isinstance(device.settings, PhysicalSettings)
-        and (identifier not in old or old[identifier] != device)
+        (old if op.kind is TransitionOperationKind.DELETE else new)[op.device_id]
+        for op in plan.operations
+        if op.kind in (TransitionOperationKind.DELETE, TransitionOperationKind.CREATE)
     ]
     return tuple(
         dict.fromkeys(

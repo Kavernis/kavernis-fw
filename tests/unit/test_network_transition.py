@@ -41,7 +41,7 @@ OBSERVED = NetworkRuntimeSnapshot(
     [
         replace(VLAN, settings=VLANSettings("nic", 40)),
         replace(VLAN, settings=VLANSettings("nic-two", 30)),
-        replace(BRIDGE, settings=BridgeSettings(("nic-two",), False)),
+        replace(BRIDGE, name="br1"),
     ],
 )
 def test_structural_replacement_has_ordered_lifecycle_plan(device):
@@ -276,3 +276,53 @@ def test_new_bridge_attachment_to_applied_unmastered_physical_is_supported():
         old, new, NetworkRuntimeSnapshot((RuntimeLink("eth1"),))
     )
     assert {t.kind for t in result} == {TransitionKind.NEW, TransitionKind.RELOAD}
+
+
+@pytest.mark.parametrize("add_member", [False, True])
+def test_stp_update_retains_bridge_and_old_member(add_member):
+    physical = NetworkDevice("port", "eth2", PhysicalSettings())
+    previous = NetworkModel(
+        (
+            NIC,
+            NIC2,
+            VLAN,
+            physical,
+            replace(BRIDGE, settings=BridgeSettings(("vlan",), False)),
+        ),
+        (),
+    )
+    desired = replace(
+        previous,
+        devices=(
+            *previous.devices[:-1],
+            replace(
+                BRIDGE,
+                settings=BridgeSettings(
+                    ("vlan", "port") if add_member else ("vlan",), True
+                ),
+            ),
+        ),
+    )
+    observed = NetworkRuntimeSnapshot(
+        (
+            RuntimeLink("eth0"),
+            RuntimeLink("eth1"),
+            RuntimeLink("eth2"),
+            RuntimeLink("vlan30", "vlan", "eth0", 30, master="br0"),
+            RuntimeLink("br0", "bridge", stp=False),
+        )
+    )
+    plan = plan_transition(previous, desired, observed)
+    assert (
+        next(t for t in plan.transitions if t.device_id == "bridge").kind
+        is TransitionKind.RELOAD
+    )
+    assert plan.recovery_delete_names == ()
+    changes = [
+        (op.kind.value, op.device_name)
+        for op in plan.operations
+        if op.kind is not TransitionOperationKind.VERIFY
+    ]
+    assert changes == [("reload", "networkd"), ("update", "br0")] + (
+        [("attach", "eth2")] if add_member else []
+    )
