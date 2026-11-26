@@ -326,3 +326,25 @@ def test_stp_update_retains_bridge_and_old_member(add_member):
     assert changes == [("reload", "networkd"), ("update", "br0")] + (
         [("attach", "eth2")] if add_member else []
     )
+
+
+def test_bridge_port_removal_preserves_phases_for_vlan_replacement():
+    nic = NetworkDevice("port", "eth2", PhysicalSettings())
+    bridge = replace(BRIDGE, settings=BridgeSettings(("nic-two", "port", "vlan")))
+    previous = NetworkModel((NIC, NIC2, VLAN, nic, bridge), ())
+    desired = NetworkModel(
+        (NIC, NIC2, replace(VLAN, settings=VLANSettings("nic", 40)), nic, BRIDGE), ()
+    )
+
+    plan = draft_transition(previous, desired)
+    assert [
+        (op.kind, op.device_name)
+        for op in plan.operations
+        if op.kind is not TransitionOperationKind.VERIFY
+    ] == [
+        (TransitionOperationKind.DETACH, "vlan30"),
+        (TransitionOperationKind.DELETE, "vlan30"),
+        (TransitionOperationKind.RELOAD, "networkd"),
+        (TransitionOperationKind.DETACH, "eth2"),
+        (TransitionOperationKind.CREATE, "vlan30"),
+    ]

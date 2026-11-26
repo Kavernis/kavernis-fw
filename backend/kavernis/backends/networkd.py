@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from ipaddress import ip_address, ip_interface, ip_network
+from itertools import dropwhile
 from math import isfinite
 from pathlib import Path
 from typing import Protocol
@@ -18,6 +19,7 @@ from typing import Protocol
 from kavernis.backends.network_runtime import effective_onlink
 from kavernis.core.network_transition import (
     NetworkTransitionPlan,
+    TransitionOperation,
     TransitionOperationKind,
 )
 from kavernis.models.device import BridgeSettings, NetworkDevice, VLANSettings
@@ -74,9 +76,10 @@ class NativeNetworkdOperations:
         progress: "NativeLifecycleProgress",
     ) -> None:
         for operation in plan.operations:
+            if operation.kind is TransitionOperationKind.RELOAD:
+                break
             if operation.kind is TransitionOperationKind.DETACH:
-                progress.refresh_files.add(f"10-kavernis-{operation.device_id}.network")
-                self._ip(["link", "set", "dev", operation.device_name, "nomaster"])
+                self._detach(operation, progress)
             elif operation.kind is TransitionOperationKind.DELETE:
                 progress.refresh_files.add(f"10-kavernis-{operation.device_id}.netdev")
                 self._ip(["link", "delete", "dev", operation.device_name])
@@ -103,6 +106,43 @@ class NativeNetworkdOperations:
                 progress.replacements[device.name] = (device, parent)
             else:
                 progress.new_names.add(operation.device_name)
+
+    def detach_standalone_ports(
+        self, plan: NetworkTransitionPlan, progress: "NativeLifecycleProgress"
+    ) -> None:
+        # The loaded definition no longer requests the former master.
+        after_reload = dropwhile(
+            lambda operation: operation.kind is not TransitionOperationKind.RELOAD,
+            plan.operations,
+        )
+        for operation in after_reload:
+            if operation.kind is not TransitionOperationKind.DETACH:
+                continue
+            name = operation.device_name
+            result = self._inspect_link(name)
+            result.check_returncode()
+            try:
+                (link,) = json.loads(result.stdout)
+                if link["ifname"] != name:
+                    raise ValueError("unexpected interface name")
+                master = link.get("master")
+            except (KeyError, TypeError, ValueError) as error:
+                raise NetworkdApplyError(
+                    f"cannot read bridge membership of {name}"
+                ) from error
+            if master is None:
+                continue  # networkd already detached the port
+            if master != operation.previous_master:
+                raise NetworkdApplyError(
+                    f"cannot detach {name} from unexpected master {master}"
+                )
+            self._detach(operation, progress)
+
+    def _detach(
+        self, operation: TransitionOperation, progress: "NativeLifecycleProgress"
+    ) -> None:
+        progress.refresh_files.add(f"10-kavernis-{operation.device_id}.network")
+        self._ip(["link", "set", "dev", operation.device_name, "nomaster"])
 
     def remove_recovery_replacements(self, progress: "NativeLifecycleProgress") -> None:
         failures: list[str] = []
@@ -508,6 +548,9 @@ def apply(
         phase = "native reload"
         lifecycle.reload_attempted = True
         operations.reload(check=True)
+        if transition_plan is not None:
+            phase = "bridge member detachment"
+            operations.detach_standalone_ports(transition_plan, lifecycle)
         phase = "runtime verification"
         if verify is not None:
             verify()

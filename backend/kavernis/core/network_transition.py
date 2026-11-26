@@ -55,6 +55,7 @@ class TransitionOperation:
     device_id: str
     device_name: str
     detail: str
+    previous_master: str | None = None
 
 
 @dataclass(frozen=True)
@@ -241,7 +242,7 @@ def validate_transition(
 def _structural_operations(
     old: dict[str, NetworkDevice], new: dict[str, NetworkDevice]
 ) -> list[TransitionOperation]:
-    """Order kernel topology changes before the target configuration reload."""
+    """Order link retirement before reload and standalone port detachment after."""
     operations: list[TransitionOperation] = []
     affected_bridges = {
         identifier
@@ -279,9 +280,13 @@ def _structural_operations(
             )
         )
 
-    # Bridge membership is a .network association, not a bridge-netdev
-    # identity change. Apply only the changed attachments on a retained bridge;
-    # STP is mutable and recreating the bridge would interrupt every member.
+    affected_vlans = {
+        identifier
+        for identifier, device in old.items()
+        if isinstance(device.settings, VLANSettings)
+        and (identifier not in new or new[identifier] != device)
+    }
+    retained_port_detachments = []
     for identifier, bridge in sorted(old.items()):
         candidate = new.get(identifier)
         if (
@@ -296,21 +301,22 @@ def _structural_operations(
         new_members = set(candidate.settings.members)
         for member_id in sorted(old_members - new_members):
             member = old[member_id]
-            operations.append(
-                TransitionOperation(
-                    TransitionOperationKind.DETACH,
-                    member_id,
-                    member.name,
-                    f"detach from bridge {bridge.name}",
-                )
+            retained_as_standalone = (
+                member_id not in affected_vlans
+                and _bridge_owner(new, member_id) is None
             )
+            operation = TransitionOperation(
+                TransitionOperationKind.DETACH,
+                member_id,
+                member.name,
+                f"detach from bridge {bridge.name}",
+                previous_master=bridge.name if retained_as_standalone else None,
+            )
+            if retained_as_standalone:
+                retained_port_detachments.append(operation)
+            else:
+                operations.append(operation)
             detached.add(member_id)
-    affected_vlans = {
-        identifier
-        for identifier, device in old.items()
-        if isinstance(device.settings, VLANSettings)
-        and (identifier not in new or new[identifier] != device)
-    }
     for identifier in sorted(affected_vlans):
         vlan = old[identifier]
         owner = _bridge_owner(old, identifier)
@@ -333,6 +339,7 @@ def _structural_operations(
         )
 
     reload_at = len(operations)
+    operations.extend(retained_port_detachments)
     for identifier, device in sorted(new.items()):
         before = old.get(identifier)
         if not isinstance(device.settings, PhysicalSettings) and (

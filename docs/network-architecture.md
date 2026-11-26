@@ -134,8 +134,9 @@ SQLite; the CLI's status categories remain the existing four categories.
 
 `SystemdNetworkdBackend` is the Debian 13/systemd 257 production activation
 boundary. For planned VLAN/bridge changes it installs changed files, performs
-scoped detach and delete operations, rechecks target names and then runs
-`networkctl reload`. Networkd creates virtual links and attaches members as
+scoped teardown, rechecks target names and then runs `networkctl reload`.
+Ports becoming standalone on a retained bridge are detached after reload if
+they still belong to that bridge. Networkd creates virtual links and attaches members as
 it processes changed definitions and their dependencies. The backend
 observes Linux and networkd through a typed runtime inspector and core requires
 static verification before success recording. This sequence is unit-tested but

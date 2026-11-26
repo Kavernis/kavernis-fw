@@ -25,13 +25,14 @@ Apply and rollback now follow these boundaries:
 3. Classify transitions by device ID/settings/dependencies; check observed Linux
    topology before assuming a managed structural change is safe. Physical kernel
    devices are never deleted or recreated.
-4. Snapshot desired state, install changed managed artifacts and fsync. While
-   networkd still has the previous definitions loaded, detach planned members,
-   delete retired or replaced links and wait until both Linux and networkd
-   report their disappearance. Recheck
-   that each planned creation name is free. Issue one `networkctl reload`.
-   Networkd creates the target bridges, requests VLANs on their configured
-   parents, and attaches members through their `Bridge=` settings.
+4. Snapshot desired state, install changed managed artifacts and fsync. Perform
+   teardown detaches, delete retired or replaced links and wait until both Linux
+   and networkd report their disappearance. Recheck that each planned creation
+   name is free. Issue one `networkctl reload`. Networkd creates target bridges,
+   requests VLANs on their configured parents, and attaches members through
+   `Bridge=`. For a port becoming standalone on a retained bridge, check its
+   master after reload. If it still belongs to its former bridge, detach it
+   explicitly. An unexpected master fails the transaction.
 5. Inspect actual Linux/networkd state with bounded polling. Only after the
    required checks pass, record success and artifact hashes in SQLite.
 

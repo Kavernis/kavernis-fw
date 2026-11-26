@@ -218,6 +218,8 @@ def test_bridge_membership(vm_network):
     devices = devices_by_id(state)
     members = devices["test-bridge"]["bridge"]["members"]
     bridge_index = ifindex("kv-test-br")
+    vlan_index = ifindex("kv-test-vlan")
+    member_index = ifindex("kv-test-d")
     members.append("test-nic-three")
     write_devices(state, devices)
     state.apply()
@@ -225,8 +227,12 @@ def test_bridge_membership(vm_network):
     members.remove("test-nic-three")
     write_devices(state, devices)
     state.apply()
-    assert observed_links(state)["kv-test-d"].master is None
+    links = observed_links(state)
+    assert links["kv-test-d"].master is None
+    assert links["kv-test-vlan"].master == "kv-test-br"
     assert ifindex("kv-test-br") == bridge_index
+    assert ifindex("kv-test-vlan") == vlan_index
+    assert ifindex("kv-test-d") == member_index
 
 
 @pytest.mark.parametrize(

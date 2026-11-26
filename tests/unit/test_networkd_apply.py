@@ -798,3 +798,122 @@ def test_stp_and_new_port_recover_through_reload_on_the_existing_bridge(
             record=lambda: pytest.fail("unverified apply recorded"),
         )
     assert reloads == [target.files, baseline.files]
+
+
+@pytest.mark.parametrize(
+    "master_after_reload,fail_verification",
+    [("kv-test-br", False), (None, False), ("foreign-br", False), ("kv-test-br", True)],
+    ids=["explicit-detach", "already-detached", "unexpected-master", "recover"],
+)
+def test_removed_bridge_member_detaches_only_after_reload(
+    tmp_path, monkeypatch, master_after_reload, fail_verification
+):
+    from kavernis.backends import networkd
+    from kavernis.backends.network_runtime import NetworkRuntimeSnapshot, RuntimeLink
+    from kavernis.core.network_transition import plan_transition
+
+    ports = (
+        NetworkDevice("test-nic", "kv-test-a", PhysicalSettings()),
+        NetworkDevice("test-nic-three", "kv-test-d", PhysicalSettings()),
+        NetworkDevice("test-vlan", "kv-test-vlan", VLANSettings("test-nic", 30)),
+    )
+    old = NetworkModel(
+        (
+            *ports,
+            NetworkDevice(
+                "test-bridge",
+                "kv-test-br",
+                BridgeSettings(("test-vlan", "test-nic-three"), False),
+            ),
+        ),
+        (),
+    )
+    new = NetworkModel(
+        (
+            *ports,
+            NetworkDevice(
+                "test-bridge", "kv-test-br", BridgeSettings(("test-vlan",), False)
+            ),
+        ),
+        (),
+    )
+    observed = NetworkRuntimeSnapshot(
+        (
+            RuntimeLink("kv-test-a"),
+            RuntimeLink("kv-test-d", master="kv-test-br"),
+            RuntimeLink("kv-test-vlan", "vlan", "kv-test-a", 30, master="kv-test-br"),
+            RuntimeLink("kv-test-br", "bridge", stp=False),
+        )
+    )
+    plan = plan_transition(old, new, observed)
+    assert [(operation.kind, operation.device_id) for operation in plan.operations] == [
+        (TransitionOperationKind.RELOAD, "networkd"),
+        (TransitionOperationKind.DETACH, "test-nic-three"),
+        (TransitionOperationKind.VERIFY, "test-bridge"),
+        (TransitionOperationKind.VERIFY, "test-vlan"),
+    ]
+    assert plan.recovery_delete_names == ()
+
+    baseline = networkd.generate(old)
+    candidate = networkd.generate(new)
+    for name, content in baseline.files.items():
+        path = tmp_path / name
+        path.write_text(content)
+        path.chmod(0o644)
+    member_artifact = tmp_path / "10-kavernis-test-nic-three.network"
+    bridge_artifact = tmp_path / "10-kavernis-test-bridge.netdev"
+    vlan_artifact = tmp_path / "10-kavernis-test-vlan.network"
+    retained_inodes = [path.stat().st_ino for path in (bridge_artifact, vlan_artifact)]
+
+    reload = ["networkctl", "reload"]
+    inspect = ["ip", "-j", "-d", "link", "show", "dev", "kv-test-d"]
+    detach = ["ip", "link", "set", "dev", "kv-test-d", "nomaster"]
+    calls = []
+
+    def run(args, *, check, **kwargs):
+        calls.append(args)
+        if args == reload and check:
+            assert "Bridge=" not in member_artifact.read_text()
+        elif args == reload:
+            assert "Bridge=kv-test-br\n" in member_artifact.read_text()
+        elif args == inspect:
+            link = {"ifname": "kv-test-d"}
+            if master_after_reload is not None:
+                link["master"] = master_after_reload
+            return subprocess.CompletedProcess(args, 0, json.dumps([link]))
+        elif args != detach:
+            pytest.fail(f"unexpected command: {args}")
+        return subprocess.CompletedProcess(args, 0)
+
+    def verify():
+        calls.append("verify")
+        if fail_verification:
+            raise RuntimeError("candidate failed verification")
+
+    def activate():
+        networkd.apply(
+            candidate,
+            tmp_path,
+            model=new,
+            transition_plan=plan,
+            verify=verify,
+            verify_recovery=lambda: calls.append("verify recovery"),
+            record=lambda: calls.append("record"),
+        )
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if master_after_reload == "foreign-br":
+        with pytest.raises(NetworkdApplyError, match="unexpected master foreign-br"):
+            activate()
+        assert calls == [reload, inspect, reload, "verify recovery"]
+    elif fail_verification:
+        with pytest.raises(RuntimeError, match="candidate failed verification"):
+            activate()
+        assert calls == [reload, inspect, detach, "verify", reload, "verify recovery"]
+    else:
+        activate()
+        mutations = [detach] if master_after_reload else []
+        assert calls == [reload, inspect, *mutations, "verify", "record"]
+    assert [
+        path.stat().st_ino for path in (bridge_artifact, vlan_artifact)
+    ] == retained_inodes
