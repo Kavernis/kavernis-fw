@@ -266,6 +266,9 @@ mocked reloads and explicit runtime observations. Opt-in integration tests requi
 an isolated network namespace or an explicitly designated disposable VM; they
 are skipped in the normal test suite.
 
+For the automated Debian 13 KVM/libvirt networkd campaign, golden-image setup,
+safety gates and report handling, see [Debian 13 integration testing](docs/debian13-integration-testing.md).
+
 The implementation covers physical/VLAN/bridge devices, logical L3 interfaces,
 existing IP client/addressing modes, static routing, editing, history, state and
 rollback. DHCP/RA/DNS servers, Prefix Delegation, firewall/NAT, VPN, bonding,

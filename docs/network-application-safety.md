@@ -25,16 +25,24 @@ Apply and rollback now follow these boundaries:
 3. Classify transitions by device ID/settings/dependencies; check observed Linux
    topology before assuming a managed structural change is safe. Physical kernel
    devices are never deleted or recreated.
-4. Snapshot desired state, atomically replace individual managed artifacts and
-   fsync. For an affected virtual topology, load target definitions with
-   `networkctl reload --no-reconfigure`, detach only planned bridge members,
-   delete only planned managed VLAN/bridge links with `ip link`, wait for each
-   deletion, create/wait for only the planned virtual identities, apply targeted
-   bridge attachments, then issue scoped `networkctl reconfigure` calls only
-   after the named link exists. This avoids a full `systemd-networkd` restart
-   and does not assume that a second unchanged reload recreates a deleted VLAN.
+4. Snapshot desired state, install changed managed artifacts and fsync. While
+   networkd still has the previous definitions loaded, detach planned members,
+   delete retired or replaced links and wait until both Linux and networkd
+   report their disappearance. Recheck
+   that each planned creation name is free. Issue one `networkctl reload`.
+   Networkd creates the target bridges, requests VLANs on their configured
+   parents, and attaches members through their `Bridge=` settings.
 5. Inspect actual Linux/networkd state with bounded polling. Only after the
    required checks pass, record success and artifact hashes in SQLite.
+
+On systemd 257, reload scans all network definitions. Bridges are independent
+netdevs. VLAN creation is requested while configuring the parent that lists
+`VLAN=`, and changing a live VLAN's tag requires replacement. Removing a
+definition leaves the kernel device in place. A parent or bridge member can be
+reconfigured even when its own file is unchanged if its referenced netdev
+changed. Kavernis preserves unchanged files with the correct mode so networkd
+can reuse their loaded objects. Concurrent external changes to networkd files
+can also take effect at reload. [v257 networkctl manual](https://github.com/systemd/systemd/blob/v257/man/networkctl.xml#L369-L386) · [v257 network reload implementation](https://github.com/systemd/systemd/blob/v257/src/network/networkd-network.c#L570-L622)
 
 `NetworkRuntimeInspector` returns immutable typed snapshots. The Linux adapter
 uses `ip -j -d link show`, `ip -j address show`, IPv4/IPv6 main-table route JSON,
@@ -127,8 +135,15 @@ The backend's narrow `BaseException` boundary begins at persistent native
 mutation and includes reload, structural lifecycle operations, verification and
 state recording. On a catchable failure, including `KeyboardInterrupt` and
 `SystemExit`, it restores the exact prior artifact bytes, removes only identities
-which this invocation actually created or deleted, reloads networkd so the
-previous topology is reconstructed, and verifies the prior static model. Cleanup
+that it deleted from the previous applied topology and that now match the
+expected same-name replacement, and reloads the previous configuration.
+A newly introduced name, including a rename destination, has no prior applied
+identity. Recovery leaves such links in place and reports any observed survivors.
+An operator may need to resolve them before retrying.
+It rewrites restored definitions for deleted netdevs and touched bridge ports
+even when their bytes match, so networkd can recreate stacked VLANs through
+their parents and restore port membership. It then verifies the prior static model.
+Cleanup
 failure is reported separately but does not prevent the remaining safe reload and
 verification attempt. The original cancellation is re-raised. Recovery failure
 is attached to that exception and printed by the CLI; secondary outcome-recording

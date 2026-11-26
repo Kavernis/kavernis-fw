@@ -3,6 +3,7 @@
 Never enable on a developer workstation or an administered router.
 """
 
+import copy
 import os
 import subprocess
 from pathlib import Path
@@ -57,7 +58,7 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
             },
             {
                 "id": "test-unrelated",
-                "name": "kv-test-unrelated",
+                "name": "kv-test-other",
                 "type": "vlan",
                 "vlan": {"parent": "test-nic", "tag": 200},
             },
@@ -109,8 +110,10 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         "kv-test-d",
         "kv-test-dpeer",
         "kv-test-vlan",
-        "kv-test-unrelated",
+        "kv-test-other",
         "kv-test-br",
+        "kv-test-renamed",
+        "kv-test-new",
     ):
         assert f'"{name}"' not in existing
     command(
@@ -150,7 +153,7 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         state.apply()
         state.rollback(first)
 
-        # Failure after native deletion/recreation but before reconfiguration
+        # Failure after native deletion but before loading target definitions
         # must reconstruct the former topology and retain the old receipt.
         previous_applied = state.store.get_domain_state("network")
         assert previous_applied is not None
@@ -199,7 +202,7 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         state.apply()
         observed = {link.name: link for link in state.inspector.inspect(10).links}
         assert observed["kv-test-vlan"].vlan_id == 40
-        assert observed["kv-test-unrelated"].vlan_id == 200
+        assert observed["kv-test-other"].vlan_id == 200
 
         # Parent replacement and bridge recreation are both live operations.
         devices["devices"][3]["vlan"]["parent"] = "test-nic-two"
@@ -207,7 +210,7 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         state.apply()
         observed = {link.name: link for link in state.inspector.inspect(10).links}
         assert observed["kv-test-vlan"].parent == "kv-test-c"
-        assert observed["kv-test-unrelated"].parent == "kv-test-a"
+        assert observed["kv-test-other"].parent == "kv-test-a"
 
         devices["devices"][5]["bridge"]["members"].append("test-nic-three")
         devices["devices"][5]["bridge"]["stp"] = True
@@ -223,6 +226,29 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         observed = {link.name: link for link in state.inspector.inspect(10).links}
         assert observed["kv-test-d"].master is None
 
+        # Renaming is a virtual-device replacement. The prior Linux identity
+        # must disappear while the ID-based bridge membership survives.
+        devices["devices"][3]["name"] = "kv-test-renamed"
+        state.paths.devices_path.write_text(yaml.safe_dump(devices))
+        state.apply()
+        observed = {link.name: link for link in state.inspector.inspect(10).links}
+        assert "kv-test-vlan" not in observed
+        assert observed["kv-test-renamed"].vlan_id == 40
+        assert observed["kv-test-renamed"].master == "kv-test-br"
+
+        # Roll back a structural change through desired-state history, never by
+        # restoring old native artifacts. This recreates the old VLAN/bridge.
+        state.rollback(first)
+        observed = {link.name: link for link in state.inspector.inspect(10).links}
+        assert "kv-test-renamed" not in observed
+        assert observed["kv-test-vlan"].vlan_id == 30
+        assert observed["kv-test-vlan"].parent == "kv-test-a"
+        assert observed["kv-test-vlan"].master == "kv-test-br"
+        assert observed["kv-test-br"].stp is False
+        devices = yaml.safe_load(state.paths.devices_path.read_text())
+        interfaces = yaml.safe_load(state.paths.interfaces_path.read_text())
+        recreated = copy.deepcopy(devices["devices"][3])
+
         # Retire the bridge and its dependent VLAN without deleting physical or
         # unrelated virtual devices.
         devices["devices"] = [
@@ -231,6 +257,7 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
             devices["devices"][2],
             devices["devices"][4],
         ]
+        state.paths.routing_path.unlink()
         interfaces["interfaces"] = []
         state.paths.devices_path.write_text(yaml.safe_dump(devices))
         state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
@@ -239,7 +266,17 @@ def test_apply_update_rollback_and_structural_reconfiguration_in_disposable_vm(
         assert "kv-test-vlan" not in observed
         assert "kv-test-br" not in observed
         assert "kv-test-a" in observed
-        assert observed["kv-test-unrelated"].vlan_id == 200
+        assert observed["kv-test-other"].vlan_id == 200
+
+        # A retired virtual device can be recreated under its immutable ID.
+        recreated["name"] = "kv-test-new"
+        recreated["vlan"] = {"parent": "test-nic-two", "tag": 101}
+        devices["devices"].append(recreated)
+        state.paths.devices_path.write_text(yaml.safe_dump(devices))
+        state.apply()
+        observed = {link.name: link for link in state.inspector.inspect(10).links}
+        assert observed["kv-test-new"].vlan_id == 101
+        assert observed["kv-test-new"].parent == "kv-test-c"
     finally:
         # Files may have been installed even if first apply failed. Exact fixture
         # names are known independently of whether apply returned a candidate.

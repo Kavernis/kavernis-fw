@@ -1,8 +1,10 @@
 """Deterministic systemd-networkd configuration generation for network devices."""
 
 import hashlib
+import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -56,14 +58,9 @@ class NativeNetworkdOperations:
     def __init__(self, timeout: float) -> None:
         self.timeout = timeout
 
-    def reload(
-        self, *, check: bool, reconfigure: bool = True
-    ) -> subprocess.CompletedProcess[str]:
-        arguments = ["networkctl", "reload"]
-        if not reconfigure:
-            arguments.append("--no-reconfigure")
+    def reload(self, *, check: bool) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            arguments,
+            ["networkctl", "reload"],
             check=check,
             capture_output=True,
             text=True,
@@ -78,153 +75,122 @@ class NativeNetworkdOperations:
     ) -> None:
         for operation in plan.operations:
             if operation.kind is TransitionOperationKind.DETACH:
+                progress.refresh_files.add(f"10-kavernis-{operation.device_id}.network")
                 self._ip(["link", "set", "dev", operation.device_name, "nomaster"])
             elif operation.kind is TransitionOperationKind.DELETE:
+                progress.refresh_files.add(f"10-kavernis-{operation.device_id}.netdev")
                 self._ip(["link", "delete", "dev", operation.device_name])
                 progress.deleted_names.add(operation.device_name)
-                self.wait_for_link(operation.device_name, present=False)
+                self.wait_for_removal(operation.device_name)
 
+        # v257 creates independent bridges at reload and stacked VLANs when
+        # configuring their parents. A link already present here is a collision.
         devices = {device.id: device for device in model.devices}
         for operation in plan.operations:
             if operation.kind is not TransitionOperationKind.CREATE:
                 continue
-            device = devices[operation.device_id]
-            # A config-only reload may already have created a previously absent
-            # target netdev. It is usable for this candidate, but it was not
-            # created by this invocation's explicit netlink action. Do not add
-            # it to automatic recovery cleanup: a concurrent foreign creator
-            # must never be deleted merely because it has a desired name.
-            if self.link_exists(device.name):
-                continue
-            if isinstance(device.settings, VLANSettings):
-                parent = devices[device.settings.parent]
-                self._ip(
-                    [
-                        "link",
-                        "add",
-                        "link",
-                        parent.name,
-                        "name",
-                        device.name,
-                        "type",
-                        "vlan",
-                        "id",
-                        str(device.settings.tag),
-                    ]
-                )
-            elif isinstance(device.settings, BridgeSettings):
-                self._ip(
-                    [
-                        "link",
-                        "add",
-                        "name",
-                        device.name,
-                        "type",
-                        "bridge",
-                        "stp_state",
-                        "1" if device.settings.stp else "0",
-                    ]
-                )
-            else:  # Defensive: transition planning must never create physical links.
+            if self.link_exists(operation.device_name):
                 raise NetworkdApplyError(
-                    f"cannot create physical device {device.name} through networkd"
+                    f"target link {operation.device_name} appeared before reload"
                 )
-            progress.created_names.add(device.name)
-            self.wait_for_link(device.name, present=True)
-
-        for operation in plan.operations:
-            if operation.kind is not TransitionOperationKind.ATTACH:
-                continue
-            bridge = _bridge_for_member(model, operation.device_id)
-            if bridge is None:
-                raise NetworkdApplyError(
-                    f"no target bridge owns member {operation.device_name}"
-                )
-            self.wait_for_link(operation.device_name, present=True)
-            self.wait_for_link(bridge.name, present=True)
-            self._ip(
-                ["link", "set", "dev", operation.device_name, "master", bridge.name]
-            )
-
-    def reconfigure_target(
-        self, plan: NetworkTransitionPlan, model: NetworkModel
-    ) -> None:
-        devices = {device.id: device for device in model.devices}
-        names: set[str] = set()
-        for operation in plan.operations:
-            if operation.kind is TransitionOperationKind.CREATE:
-                names.add(operation.device_name)
+            if operation.device_name in progress.deleted_names:
                 device = devices[operation.device_id]
-                if isinstance(device.settings, VLANSettings):
-                    names.add(devices[device.settings.parent].name)
-            elif (
-                operation.kind
-                in (
-                    TransitionOperationKind.ATTACH,
-                    TransitionOperationKind.DETACH,
+                parent = (
+                    devices[device.settings.parent].name
+                    if isinstance(device.settings, VLANSettings)
+                    else None
                 )
-                and operation.device_id in devices
-            ):
-                names.add(operation.device_name)
-        for name in sorted(names):
-            self.wait_for_link(name, present=True)
-            subprocess.run(
-                ["networkctl", "reconfigure", name],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-            )
+                progress.replacements[device.name] = (device, parent)
+            else:
+                progress.new_names.add(operation.device_name)
 
-    def remove_recovery_identities(self, names: set[str]) -> None:
+    def remove_recovery_replacements(self, progress: "NativeLifecycleProgress") -> None:
         failures: list[str] = []
-        for name in sorted(names):
-            result = subprocess.run(
-                ["ip", "link", "delete", "dev", name],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-            )
-            if result.returncode and not _missing_link(result.stderr):
-                failures.append(f"{name}: {result.stderr.strip() or result.returncode}")
-        if failures:
-            raise NetworkdApplyError(
-                "cannot remove managed virtual device(s) during recovery: "
-                + "; ".join(failures)
-            )
-
-    def wait_for_link(self, name: str, *, present: bool) -> None:
-        deadline = time.monotonic() + self.timeout
-        last_error = "no observation"
-        while True:
-            exists = self.link_exists(
-                name, timeout=max(0.1, min(self.timeout, deadline - time.monotonic()))
-            )
-            if exists == present:
-                return
-            last_error = "link exists" if exists else "link is absent"
-            if time.monotonic() >= deadline:
-                state = "appear" if present else "disappear"
-                raise NetworkdApplyError(
-                    f"timed out waiting for {name} to {state}: {last_error}"
+        for name, (device, parent) in sorted(progress.replacements.items()):
+            try:
+                result = self._inspect_link(name)
+                if result.returncode and _missing_link(result.stderr):
+                    continue
+                result.check_returncode()
+                (link,) = json.loads(result.stdout)
+                info = link["linkinfo"]
+                matches = (
+                    link["ifname"] == name and info["info_kind"] == device.kind.value
                 )
+                if isinstance(device.settings, VLANSettings):
+                    matches = matches and (
+                        link.get("link") == parent
+                        and "link_netnsid" not in link
+                        and info["info_data"]["id"] == device.settings.tag
+                    )
+                elif isinstance(device.settings, BridgeSettings):
+                    matches = matches and info["info_data"]["stp_state"] == int(
+                        device.settings.stp
+                    )
+                if not matches:
+                    raise NetworkdApplyError("replacement identity does not match")
+                self._ip(["link", "delete", "dev", name])
+                self.wait_for_removal(name)
+            except (
+                OSError,
+                subprocess.SubprocessError,
+                NetworkdApplyError,
+                KeyError,
+                ValueError,
+                TypeError,
+            ) as error:
+                failures.append(f"{name}: {error}")
+        if failures:
+            raise NetworkdApplyError("; ".join(failures))
+
+    def wait_for_removal(self, name: str) -> None:
+        # Reload copies ifindices from networkd's old netdev objects. Wait for
+        # its RTM_DELLINK processing too, before reusing a retired name.
+        deadline = time.monotonic() + self.timeout
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not self.link_exists(name, timeout=remaining):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = subprocess.run(
+                    ["networkctl", "--json=short", "status", "--all"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                )
+                try:
+                    links = json.loads(result.stdout)["Interfaces"]
+                    if all(link["Name"] != name for link in links):
+                        return
+                except (KeyError, TypeError, ValueError) as error:
+                    raise NetworkdApplyError(
+                        "cannot read networkd link identities"
+                    ) from error
             time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+        raise NetworkdApplyError(
+            f"timed out waiting for {name} removal from Linux and networkd"
+        )
 
     def link_exists(self, name: str, *, timeout: float | None = None) -> bool:
-        result = subprocess.run(
-            ["ip", "-j", "-d", "link", "show", "dev", name],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout if timeout is None else timeout,
-        )
+        result = self._inspect_link(name, timeout=timeout)
         if result.returncode == 0:
             return True
         if _missing_link(result.stderr):
             return False
         raise NetworkdApplyError(
             f"cannot inspect link {name}: {result.stderr.strip() or result.returncode}"
+        )
+
+    def _inspect_link(
+        self, name: str, *, timeout: float | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["ip", "-j", "-d", "link", "show", "dev", name],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=self.timeout if timeout is None else timeout,
         )
 
     def _ip(self, arguments: list[str]) -> None:
@@ -246,23 +212,13 @@ class NativeLifecycleProgress:
     """Facts established by this invocation, used to scope recovery cleanup."""
 
     deleted_names: set[str] = field(default_factory=set)
-    created_names: set[str] = field(default_factory=set)
-
-    @property
-    def recovery_cleanup_names(self) -> set[str]:
-        return self.deleted_names | self.created_names
-
-
-def _bridge_for_member(model: NetworkModel, member_id: str) -> NetworkDevice | None:
-    return next(
-        (
-            device
-            for device in model.devices
-            if isinstance(device.settings, BridgeSettings)
-            and member_id in device.settings.members
-        ),
-        None,
+    replacements: dict[str, tuple[NetworkDevice, str | None]] = field(
+        default_factory=dict
     )
+
+    refresh_files: set[str] = field(default_factory=set)
+    new_names: set[str] = field(default_factory=set)
+    reload_attempted: bool = False
 
 
 @dataclass(frozen=True)
@@ -535,7 +491,9 @@ def apply(
     try:
         directory.mkdir(parents=True, exist_ok=True)
         for filename, content in candidate.files.items():
-            _write_atomically(directory / filename, content)
+            _install_artifact(
+                directory / filename, content.encode(), previous.get(filename)
+            )
         for filename in sorted(set(previous) - set(candidate.files)):
             (directory / filename).unlink()
         _sync_directory(directory)
@@ -544,18 +502,12 @@ def apply(
                 raise ValueError(
                     "structural network transition requires a target model"
                 )
-            phase = "load target networkd configuration"
-            # systemd 257 does not apply immutable netdev changes to an existing
-            # link. Load the candidate without broad L3 reconfiguration, then
-            # perform exact scoped lifecycle actions below.
-            operations.reload(check=True, reconfigure=False)
+            # Retire immutable identities before networkd sees the candidate.
             phase = "native device lifecycle"
             operations.execute_lifecycle(transition_plan, model, lifecycle)
-            phase = "target interface reconfiguration"
-            operations.reconfigure_target(transition_plan, model)
-        else:
-            phase = "native reload"
-            operations.reload(check=True)
+        phase = "native reload"
+        lifecycle.reload_attempted = True
+        operations.reload(check=True)
         phase = "runtime verification"
         if verify is not None:
             verify()
@@ -602,13 +554,13 @@ def _recover(
 ) -> str:
     """Best effort cleanup, reporting each boundary without losing the cause."""
     try:
-        _restore(directory, previous)
+        _restore(directory, previous, lifecycle.refresh_files)
     except BaseException as error:
         return f"artifact recovery failed: {type(error).__name__}: {error}"
     details = ["previous files restored"]
-    if lifecycle.recovery_cleanup_names:
+    if lifecycle.reload_attempted and lifecycle.replacements:
         try:
-            operations.remove_recovery_identities(lifecycle.recovery_cleanup_names)
+            operations.remove_recovery_replacements(lifecycle)
             details.append("scoped virtual cleanup completed")
         except BaseException as error:
             details.append(f"scoped virtual cleanup failed: {error}")
@@ -624,6 +576,18 @@ def _recover(
     except BaseException as error:
         details.append(f"recovery reload failed: {error}")
         return "; ".join(details)
+    if lifecycle.reload_attempted and lifecycle.new_names:
+        try:
+            remaining = sorted(
+                name for name in lifecycle.new_names if operations.link_exists(name)
+            )
+            if remaining:
+                details.append(
+                    "new virtual links with unproven ownership left in place: "
+                    + ", ".join(remaining)
+                )
+        except BaseException as error:
+            details.append(f"cannot inspect new virtual links after recovery: {error}")
     if verify is None:
         return "; ".join([*details, "runtime restoration unverified"])
     try:
@@ -716,13 +680,23 @@ def _sync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
-def _restore(directory: Path, previous: Mapping[str, bytes]) -> None:
+def _install_artifact(path: Path, content: bytes, existing: bytes | None) -> None:
+    if content != existing or stat.S_IMODE(path.stat().st_mode) != NETWORKD_FILE_MODE:
+        _write_atomically(path, content)
+
+
+def _restore(directory: Path, previous: Mapping[str, bytes], refresh: set[str]) -> None:
     """Atomically restore prior files, then remove newly introduced artifacts."""
     if not directory.exists():
         return
+    current = _managed_files_bytes(directory)
     for filename, content in previous.items():
-        _write_atomically(directory / filename, content)
-    for filename in sorted(set(_managed_files_bytes(directory)) - set(previous)):
+        # Even a failure before the target reload may have detached a port or
+        # deleted a VLAN. A fresh old netdev invalidates its parent's cached
+        # Network object in v257, causing stacked creation on recovery reload.
+        existing = None if filename in refresh else current.get(filename)
+        _install_artifact(directory / filename, content, existing)
+    for filename in sorted(set(current) - set(previous)):
         (directory / filename).unlink()
     _sync_directory(directory)
 

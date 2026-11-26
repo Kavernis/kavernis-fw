@@ -233,7 +233,7 @@ def validate_transition(
 def _structural_operations(
     old: dict[str, NetworkDevice], new: dict[str, NetworkDevice]
 ) -> list[TransitionOperation]:
-    """Destroy dependants before dependencies; target networkd recreates them."""
+    """Order kernel topology changes before the target configuration reload."""
     operations: list[TransitionOperation] = []
     affected_bridges = {
         identifier
@@ -297,17 +297,6 @@ def _structural_operations(
                 )
             )
             detached.add(member_id)
-        for member_id in sorted(new_members - old_members):
-            member = new[member_id]
-            operations.append(
-                TransitionOperation(
-                    TransitionOperationKind.ATTACH,
-                    member_id,
-                    member.name,
-                    f"attach to existing bridge {bridge.name}",
-                )
-            )
-
     affected_vlans = {
         identifier
         for identifier, device in old.items()
@@ -335,45 +324,54 @@ def _structural_operations(
             )
         )
 
-    if operations:
-        operations.append(
-            TransitionOperation(
-                TransitionOperationKind.RELOAD,
-                "networkd",
-                "networkd",
-                "reload target networkd artifacts before recreation",
-            )
-        )
+    reload_at = len(operations)
     for identifier, device in sorted(new.items()):
         before = old.get(identifier)
         if not isinstance(device.settings, PhysicalSettings) and (
-            before is None or before != device
+            before is None
+            or identifier in affected_bridges
+            or identifier in affected_vlans
         ):
             operations.append(
                 TransitionOperation(
                     TransitionOperationKind.CREATE,
                     identifier,
                     device.name,
-                    "create/recreate managed virtual device from target netdev",
+                    "create managed virtual device with target settings",
                 )
             )
     for identifier, bridge in sorted(new.items()):
         if not isinstance(bridge.settings, BridgeSettings):
             continue
         before = old.get(identifier)
-        if before is None or identifier in affected_bridges:
-            for member_id in bridge.settings.members:
+        retained_members = set()
+        if (
+            before
+            and isinstance(before.settings, BridgeSettings)
+            and identifier not in affected_bridges
+        ):
+            retained_members = set(before.settings.members) - affected_vlans
+        for member_id in bridge.settings.members:
+            if member_id not in retained_members:
                 member = new[member_id]
                 operations.append(
                     TransitionOperation(
                         TransitionOperationKind.ATTACH,
                         member_id,
                         member.name,
-                        f"attach to bridge {bridge.name} through target networkd "
-                        "configuration",
+                        f"attach to bridge {bridge.name}",
                     )
                 )
     if operations:
+        operations.insert(
+            reload_at,
+            TransitionOperation(
+                TransitionOperationKind.RELOAD,
+                "networkd",
+                "networkd",
+                "load target definitions and configure affected links",
+            ),
+        )
         for identifier, device in sorted(new.items()):
             if not isinstance(device.settings, PhysicalSettings):
                 operations.append(

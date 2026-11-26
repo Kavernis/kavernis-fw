@@ -424,16 +424,9 @@ def test_leftover_new_virtual_device_is_not_reported_as_recovered(
 
     monkeypatch.setattr(state.inspector, "inspect", inspect)
     monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
-    # Keep the simulated kernel link present after recovery cleanup so this
-    # test exercises the fail-closed verification path rather than attempting
-    # a real host netlink delete.
-    monkeypatch.setattr(
-        networkd.NativeNetworkdOperations,
-        "remove_recovery_identities",
-        lambda *_: None,
-    )
     with pytest.raises(StateStoreError) as caught:
         state.apply()
+    assert ["ip", "link", "delete", "dev", "vlan30"] not in native
     assert "retired managed virtual device remains: vlan30" in " ".join(
         caught.value.__notes__
     )

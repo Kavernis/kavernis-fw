@@ -133,10 +133,10 @@ SQLite; the CLI's status categories remain the existing four categories.
 ## Operational limits
 
 `SystemdNetworkdBackend` is the Debian 13/systemd 257 production activation
-boundary. `networkctl reload` alone is insufficient: for planned VLAN/bridge
-changes it loads target definitions without broad reconfiguration, coordinates
-scoped detachment/deletion and explicit virtual-device creation, waits for link
-state transitions, then reconfigures only existing affected links. The backend
+boundary. For planned VLAN/bridge changes it installs changed files, performs
+scoped detach and delete operations, rechecks target names and then runs
+`networkctl reload`. Networkd creates virtual links and attaches members as
+it processes changed definitions and their dependencies. The backend
 observes Linux and networkd through a typed runtime inspector and core requires
 static verification before success recording. This sequence is unit-tested but
 still requires the gated Debian 13 VM suite for native validation.

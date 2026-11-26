@@ -157,9 +157,10 @@ def test_virtual_rename_to_confirmed_absent_name_has_scoped_recreate_plan():
     )
     plan = plan_transition(previous, desired, observed)
     assert plan.recovery_delete_names == ("vlan30", "vlan40")
-    assert [operation.kind for operation in plan.operations][:2] == [
+    assert [operation.kind for operation in plan.operations][:3] == [
         TransitionOperationKind.DELETE,
         TransitionOperationKind.RELOAD,
+        TransitionOperationKind.CREATE,
     ]
 
 
@@ -256,7 +257,8 @@ def test_bridge_membership_change_uses_targeted_attachment_not_recreation():
     )
     plan = plan_transition(previous, desired, observed)
     assert not any(
-        operation.kind is TransitionOperationKind.DELETE
+        operation.kind
+        in (TransitionOperationKind.DELETE, TransitionOperationKind.CREATE)
         and operation.device_id == "bridge"
         for operation in plan.operations
     )
