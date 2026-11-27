@@ -27,10 +27,16 @@ Apply and rollback now follow these boundaries:
    devices are never deleted or recreated.
 4. Snapshot desired state, install changed managed artifacts and fsync. Perform
    teardown detaches, delete retired or replaced links and wait until both Linux
-   and networkd report their disappearance. Recheck that each planned creation
-   name is free. Issue one `networkctl reload`. Networkd creates target bridges,
-   requests VLANs on their configured parents, and attaches members through
-   `Bridge=`. For a port becoming standalone on a retained bridge, check its
+   and networkd report their disappearance. Immediately before each of those
+   commands, re-read the named link and require the identity bound at planning
+   (see [Link identity before destructive operations](#link-identity-before-destructive-operations)).
+   Recheck that each planned creation name is free, by name and in one full
+   link dump whose interface indices become the pre-reload baseline. Issue one
+   `networkctl reload`. Networkd creates target bridges, requests VLANs on
+   their configured parents, and attaches members through `Bridge=`. Bind each
+   created link to its interface index; a link carrying a planned name with
+   another kind, parent, VLAN ID or a pre-reload index fails the transaction.
+   For a port becoming standalone on a retained bridge, check its identity and
    master after reload. If it still belongs to its former bridge, detach it
    explicitly. An unexpected master fails the transaction.
 5. Inspect actual Linux/networkd state with bounded polling. Only after the
@@ -57,7 +63,7 @@ and [iproute2 link output](https://github.com/iproute2/iproute2/blob/main/lib/ut
 | --- | --- |
 | Physical devices | Present; not a VLAN/bridge substituted for an adopted device |
 | VLANs | Present, VLAN kind, tag, local parent |
-| Bridges | Present, bridge kind, STP setting; each expected member attached |
+| Bridges | Present, bridge kind, STP setting; each expected member attached; no other link attached as a port |
 | Managed device association | Exact generated `.network` path selected by networkd; no unverified network-file drop-ins |
 | Setup state | `configured` for static-only devices; `configured` or `configuring` for devices delegating dynamic addressing |
 | Static addresses | Expected IPv4/IPv6 address and prefix present; tentative or DAD-failed addresses do not count |
@@ -155,33 +161,120 @@ This is fail-closed detection, not a device reconciliation engine. Errors identi
 the transition and require controlled maintenance; they do not suggest arbitrary
 kernel cleanup. Rollback uses the same checks **before replacing live YAML**.
 
+## Link identity before destructive operations
+
+iproute2 addresses a link by name. A name alone is never treated as identity.
+The transition plan binds every detach and delete to the link observed during
+planning: its kind, for a VLAN its parent and VLAN ID, and its kernel interface
+index. Immediately before `ip link set dev NAME nomaster` or
+`ip link delete dev NAME`, the backend re-reads that one link and compares it.
+The outcomes are distinct:
+
+| Observation | Detach | Delete |
+| --- | --- | --- |
+| Identity matches, state as planned | Detach from the planned former bridge | Delete |
+| Identity matches, port has no master | Already converged; no command is issued | not applicable |
+| Link is missing | Refused: the link disappeared after planning | Refused: the link disappeared after planning |
+| Other kind, VLAN parent, VLAN ID or interface index; parent in another namespace; name is only an alternative name of another link | Refused: not the planned device | Refused: not the planned device |
+| Attached to a bridge other than the planned former one | Refused: unexpected master | not applicable |
+| Has ports the plan does not itself detach from it, or links stacked on it | not applicable | Refused: the delete would affect other links |
+| Planned identity is physical, or the plan carries no identity | Refused when no identity | Refused |
+
+A refusal aborts the transaction before the command is issued and enters normal
+recovery. Nothing is deleted or detached after a failed check, and a mismatch
+is never reported as success. A missing link is refused rather than accepted
+because the applied topology was just verified to contain it: its disappearance
+means another actor is changing the network during the transaction.
+
+The check and the command are two steps, and iproute2 resolves its `dev`
+argument by name. The check therefore narrows the window in which another
+privileged process can replace the link behind a name, but does not close it.
+Interface-index comparison detects replacement between planning and the check;
+it does not make a name-based delete atomic. A netlink `RTM_DELLINK` addressed
+by interface index would bind the delete to the verified object. It was
+evaluated and deferred: it needs either a new dependency or a hand-written
+netlink encoder in the privileged path, and it could not be validated against
+Debian 13 in the environment where this check was written. Kavernis instead
+requires exclusive management of its declared devices (see
+[Known limitations](#known-limitations)).
+
 ## Interruption and recovery
 
 The backend's narrow `BaseException` boundary begins at persistent native
 mutation and includes reload, structural lifecycle operations, verification and
 state recording. On a catchable failure, including `KeyboardInterrupt` and
-`SystemExit`, it restores the exact prior artifact bytes, removes only identities
-that it deleted from the previous applied topology and that now match the
-expected same-name replacement, and reloads the previous configuration.
-A newly introduced name, including a rename destination, has no prior applied
-identity. Recovery leaves such links in place and reports any observed survivors.
-An operator may need to resolve them before retrying.
-It rewrites restored definitions for deleted netdevs and touched bridge ports
-even when their bytes match, so networkd can recreate stacked VLANs through
-their parents and restore port membership. It then verifies the prior static model.
-Cleanup
-failure is reported separately but does not prevent the remaining safe reload and
+`SystemExit`, it restores the exact prior artifact bytes, removes the virtual
+links proven to have been created by this transaction, and reloads the previous
+configuration. It rewrites restored definitions for deleted netdevs and touched
+bridge ports even when their bytes match, so networkd can recreate stacked
+VLANs through their parents and restore port membership. It then checks that no
+candidate link survived and verifies the prior static model. Cleanup failure is
+reported separately but does not prevent the remaining safe reload and
 verification attempt. The original cancellation is re-raised. Recovery failure
-is attached to that exception and printed by the CLI; secondary outcome-recording
-failures do not hide the cause.
+is attached to that exception and printed by the CLI; secondary
+outcome-recording failures do not hide the cause.
 
-File restoration and successful recovery reload are reported separately from
-runtime recovery. Without a prior applied baseline matching the restored files,
-runtime restoration is explicitly unverified. Recovery does not touch physical
-links or unexpected devices; if its scoped cleanup cannot remove an affected
-virtual device, it reports incomplete recovery rather than claiming success.
-Even verified prior static properties do not prove restored connectivity or
-dynamic leases.
+### Transaction-owned links
+
+A link the candidate asked networkd to create can block the previous identity.
+A renamed VLAN, for example, holds the parent and VLAN ID that the previous
+name needs, and Linux allows only one VLAN per parent and ID. Recovery
+therefore removes such links before reloading the previous files, but only when
+every one of these holds:
+
+1. The candidate reload was attempted. Before it, networkd cannot have created
+   a candidate, and recovery deletes nothing.
+2. The name was free before the reload: by name, and in a full link dump taken
+   immediately before the reload, including alternative names.
+3. The link now observed under the name has the requested immutable identity:
+   the name itself, the kind, and for a VLAN the parent and VLAN ID, with the
+   parent in this network namespace.
+4. Its interface index is not in that pre-reload dump. Linux does not change
+   the index, kind, VLAN parent or VLAN ID of an existing link, so a link that
+   already existed can never satisfy this, whatever its name is now.
+5. If the backend bound the link after the reload, its interface index is
+   unchanged. If the failure came before the link could be bound, a bridge
+   must also carry the requested STP state.
+6. Deleting it would not release ports other than its declared members and
+   would not destroy links stacked on it.
+
+Absence before the reload is only the opportunity to create a link; conditions
+3 to 5 are what tie the observed kernel object to this transaction. A link that
+fails any condition is left in place and named in the report with the reason.
+A candidate that no longer exists is skipped. One link's failure does not stop
+the attempt for the others, the reload or the verification.
+
+What this cannot exclude: another privileged process that creates a link with
+the same name, kind, parent and VLAN ID after the baseline dump and before the
+backend first observes it is indistinguishable from networkd's own creation.
+The kernel can also reuse an interface index after a counter wrap or an
+explicit request. Cleanup, like every delete, is a check followed by a
+name-based command.
+
+### What recovery reports
+
+File restoration, cleanup, the recovery reload and runtime restoration are
+reported as separate facts. `required static runtime restoration verified`
+appears only when the previous files are restored, the reload succeeded, no
+link with a candidate name remains and the previous model passed the same
+runtime verification as a normal apply. A zero exit status from
+`networkctl reload` is never the evidence. The other outcomes are:
+
+| Report | Meaning |
+| --- | --- |
+| `removed links created by this transaction: …` | Those candidate links met every ownership condition and were deleted |
+| `scoped virtual cleanup failed: …` | At least one candidate was left in place or could not be deleted; each reason follows |
+| `recovery reload failed: …` | The previous files are restored on disk but networkd did not load them; runtime state is not verified |
+| `links with candidate names remain after recovery: …` | A candidate name is still occupied, by a link left in place or one networkd created late |
+| `runtime recovery incomplete` | The previous model verified, but a candidate link remains |
+| `runtime recovery failed: …` | The previous model did not verify; the issues follow |
+| `runtime restoration unverified` | No applied baseline matched the restored files, so nothing could be verified |
+
+SQLite keeps the previous successful revision in every one of these cases.
+Recovery does not touch physical links or links it cannot prove it created.
+A link networkd creates asynchronously after the cleanup pass is detected and
+reported, not deleted: the cleanup runs once. Even verified prior static
+properties do not prove restored connectivity or dynamic leases.
 
 Before native mutation, rollback interruption during YAML replacement/history
 creation attempts restoration of the outgoing desired resource set. Once the
@@ -199,11 +292,113 @@ Recovery does not guarantee preservation of an SSH session.
 
 Apply structural changes from the appliance's local VM or physical console when
 the affected device carries management traffic. If access is lost, use that
-console to inspect `kavernis status network`, `networkctl status` and `ip -d
-link`, then either run `kavernis rollback network <revision>` or restore a known
-valid desired-state revision and apply it. Do not manually delete arbitrary
-interfaces to force convergence: Kavernis deliberately fails closed when it
-cannot establish ownership.
+console and follow [Recovery troubleshooting](#recovery-troubleshooting). Do
+not manually delete arbitrary interfaces to force convergence: Kavernis
+deliberately fails closed when it cannot establish ownership.
+
+## Recovery troubleshooting
+
+Use this when an apply or rollback failed and its report does not end with
+`required static runtime restoration verified`, in particular when it names
+links that remain after recovery. Work from the local or out-of-band console:
+the affected devices may carry your management session, and nothing below is
+safe to script over a connection that depends on them.
+
+**1. Read the failure report.** The CLI prints the failed phase and every
+recovery fact listed under [What recovery reports](#what-recovery-reports). It
+names each surviving link and why it was left in place. `kavernis status
+network` shows the applied revision, which is still the last successful one,
+and the recorded failure outcome.
+
+**2. Inspect the runtime without changing it.** These commands only read:
+
+```sh
+ip -d link show
+ip -d -j link show dev NAME
+bridge link show
+ip address show
+ip route show table main
+```
+
+For each link in question note the interface index (the leading number), the
+kind, for a VLAN its `link` parent and `id`, and its `master`. A parent shown
+with `link-netnsid` lives in another network namespace.
+
+**3. Correlate each link with the two configurations.** The previous
+configuration is the applied revision; the candidate is the current
+`/etc/kavernis/network/*.yaml`. `kavernis plan network` shows the difference
+without side effects. For every surviving link decide which of these it is:
+
+* the candidate's device, with exactly the candidate's name, kind, parent and
+  VLAN ID;
+* the previous configuration's device, which should exist;
+* neither, or a link whose properties match neither declaration.
+
+The report's reason matters here. `interface index … predates the reload` and
+`interface index X instead of Y` both mean the link is not the kernel object
+Kavernis created, even if every other property matches the candidate.
+
+**4. Inspect networkd.**
+
+```sh
+networkctl list
+networkctl status NAME
+ls -l /run/systemd/network /etc/systemd/network
+journalctl -u systemd-networkd -b --no-pager
+```
+
+`networkctl status` shows which `.network` file networkd selected for a link
+and its setup state. After a completed file restoration the managed
+`10-kavernis-*` files are the previous configuration's files again. A link
+selected by no Kavernis file is not managed by the restored configuration. The
+journal shows why networkd could not create a device, typically because the
+name or the parent and VLAN ID pair is already in use.
+
+**5. Decide whether restoration is incomplete.** It is incomplete if any
+previous virtual device is missing, has another parent, VLAN ID or master, if a
+previous static address or route is absent, or if a link with a candidate name
+remains. `runtime recovery incomplete` means the previous model is back and
+only an extra link remains. `runtime recovery failed` means the previous model
+itself is not in place.
+
+**6. Know what Kavernis will and will not do next.** Structural planning
+rejects any drift between the applied topology and Linux. While a previous
+device is missing or altered, a further `kavernis apply` **and**
+`kavernis rollback network <revision>` are both rejected before any change,
+with `Applied topology does not match Linux`. A surviving link that occupies a
+name the next candidate wants to create is rejected as a name collision.
+Neither command cleans up for you, and repeating them does not change the
+runtime. If only an unrelated extra link remains and the applied topology is
+intact, a rollback or a corrected apply that does not need that name can
+proceed.
+
+**7. Manual intervention.** It is required when a previous device cannot come
+back because another link holds its name or its parent and VLAN ID, or when a
+candidate link remains whose ownership Kavernis could not prove. There is no
+command that is safe in general. Removing a link is a decision about one
+specific kernel object, taken by an administrator who has established, from
+steps 2 to 4, what created it and what depends on it:
+
+* Never remove a link because its name appears in a report. Kavernis left it
+  in place precisely because the name was not enough.
+* Find the owner first. Another network manager, a container or virtualization
+  runtime, or an administrator's own command may have created it, and removing
+  it then breaks that owner or simply triggers its recreation. Resolve the
+  conflict at its source.
+* Deleting a bridge releases every port; deleting a device destroys every VLAN
+  stacked on it. Check `master` and `link` references in step 2 before acting.
+* Re-read the link immediately before acting and confirm the interface index
+  is the one you investigated.
+* Never remove a physical device, and never restart `systemd-networkd` or
+  flush interfaces to force convergence.
+
+Once the conflicting link has been dealt with by its owner or by that
+deliberate decision, run `networkctl reload` so networkd retries the restored
+definitions, confirm with steps 2 and 4 that the previous devices, memberships,
+addresses and routes are back, and only then run `kavernis apply` or
+`kavernis rollback network <revision>`. If the previous topology cannot be
+re-established this way, keep console access and treat the appliance's network
+as unmanaged until it has been rebuilt in a maintenance window.
 
 ## SQLite preflight and remaining windows
 
@@ -236,13 +431,52 @@ bounded tool queries, not one atomic kernel snapshot, and unrelated agents can
 change the network immediately after verification. A queued networkd operation
 may also continue after its client times out. These remain operational limits.
 
+## Known limitations
+
+* **No confirmed-apply watchdog.** A change that verifies but cuts off the
+  administrator is not reverted automatically. There is no remote-confirmation
+  timer.
+* **No power-loss atomicity.** YAML, Git, native files, Linux and SQLite are
+  separate stores. SIGKILL, power loss or kernel failure during a transaction
+  can leave them inconsistent, and nothing replays or undoes the transaction
+  at boot.
+* **Strict applied-topology drift rejection.** Any difference between the
+  applied topology and Linux blocks every structural apply and rollback until
+  it is resolved outside Kavernis. There is no reconciliation or adoption of
+  drifted devices.
+* **Other privileged network managers.** Every identity check is a userspace
+  read followed by a name-based command. A process that ignores the advisory
+  lock and changes links at the same moment can defeat a check after it has
+  passed, or create a link that is indistinguishable from the one networkd was
+  asked to create. Kavernis assumes exclusive management of its declared
+  devices and names.
+* **Cleanup needs proof.** A candidate link whose ownership cannot be
+  established is never deleted, and a link created after the single cleanup
+  pass is only reported. Recovery is then incomplete and needs the manual
+  procedure above.
+
 ## Validation and integration boundaries
 
 Unit tests cover JSON normalization, static requirements, dynamic pending state,
 bounded waits, stale static values, topology transitions, applied-state ordering,
 recovery failures, cancellations, lock lifetime, SQLite preflight and rollback
-history. Simulated transaction tests are explicitly labelled; they are not proof
-of kernel or networkd behavior.
+history. Link-identity and ownership tests run against an in-memory model of
+the kernel link table and networkd (`tests/fake_network_host.py`), covering
+accepted and refused detaches, deletes and recovery cleanups. Simulated
+transaction tests are explicitly labelled; they are not proof of kernel or
+networkd behavior.
+
+The unit suite cannot start host network management. An autouse guard rejects
+every subprocess except an explicit allowlist, rejects shell execution, and
+names `ip`, `networkctl`, `systemctl` and related tools in its failure. The one
+audited exception is the `script_sandbox` fixture in `tests/unit/conftest.py`,
+used to test `scripts/run-network-vm-tests.sh` against fakes. It runs only the
+scripts on its own list, with an environment consisting of a private `PATH`
+and `FAKE_*` variables. That `PATH` holds a fixed list of benign utilities,
+the test's fakes, and tripwires that fail the test if a network-management
+command is called; any other program is simply not found. This confines
+command lookup, not the process: it is not a kernel sandbox, so a companion
+test fails if an audited script names a program by absolute path.
 
 Run the kernel parser/topology smoke test in a disposable user/network namespace:
 
@@ -252,8 +486,8 @@ KAVERNIS_RUN_NETNS_TESTS=1 .venv/bin/pytest -q tests/integration/test_runtime_na
 
 It creates veth/VLAN/bridge objects only after entering a new namespace and refuses
 direct host-namespace execution. Namespace teardown removes them. It tests actual
-kernel observations, **not** networkd activation. This Codex environment rejected
-namespace creation (`Operation not permitted`), so this test was skipped.
+kernel observations, **not** networkd activation. Where unprivileged namespace
+creation is not permitted, the test skips.
 
 For full native activation, use a fresh disposable Debian VM with systemd 257+
 and systemd-networkd running, no existing Kavernis artifacts, and no earlier
@@ -273,12 +507,41 @@ also run independently. The VLAN recovery cases deliberately delete the target
 VLAN before a forced failure or replace it then force verification to fail.
 The bridge recovery case forces a precommit failure after verifying the new
 STP state and membership, then checks the original bridge index and receipt.
-The previous Debian 13 run reached the combined STP/member update, timed out
-with missing static L3, and reported verified restoration of the old state.
-The revised scenarios require a new disposable-VM run. To distinguish carrier
-timing from a persistent configuration error, capture timestamped link events
-and `bridge -j -d link show` during the transition. Post-recovery observations
-describe the restored baseline.
+To distinguish carrier timing from a persistent configuration error, capture
+timestamped link events and `bridge -j -d link show` during the transition.
+Post-recovery observations describe the restored baseline.
+
+### Observed native results
+
+These are results of specific runs, not guarantees. They describe the tested
+fixture topology on one platform and say nothing about hardware NICs, other
+systemd versions or concurrent network managers.
+
+On a disposable Debian 13 (Trixie) VM with systemd-networkd 257, the suite as
+it stood before the ownership and identity hardening passed 13 of 13 cases:
+
+| Group | Cases | Passed |
+| --- | --- | --- |
+| Normal lifecycle: static update and rollback; VLAN replacement, rename and rollback; bridge membership; in-place STP (two cases); cold-start STP; virtual removal and recreation | 7 | 7 |
+| Structural recovery: after VLAN deletion; after VLAN recreation; bridge STP/membership precommit failure | 3 | 3 |
+| Transactional recovery (`test_networkd_recovery_vm.py`): verification failure; SQLite precommit failure; post-commit interruption | 3 | 3 |
+
+The link-identity checks, the transaction-owned cleanup and the eight cases
+below were added afterwards. They are covered by unit tests against the
+in-memory host model, and **have not yet been run on Debian 13**. Until a
+campaign passes on the revision that contains them, the 13 results above are
+evidence for the earlier behavior only.
+
+| New case in `test_networkd_vm.py` | What it exercises |
+| --- | --- |
+| `test_vlan_rename_recovery_removes_the_new_link` | Failed rename to an unused name; the new link is removed, the old identity returns, and a retry and a rollback then succeed |
+| `test_new_vlan_recovery_removes_the_created_link` | Failed creation of an additional VLAN |
+| `test_recovery_preserves_a_foreign_link_holding_the_candidate_name` | A same-name, same-parent, same-ID link swapped in before recovery is preserved; recovery reports failure and the next apply is rejected for drift |
+| `test_bridge_rename_recovery` | Failed bridge rename; the new bridge is removed without deleting its port |
+| `test_bridge_removal_recovery` | Failed bridge retirement; the bridge, its address and its port return |
+| `test_bridge_member_removal_recovery` | Failed removal of a port from a retained bridge |
+| `test_member_moves_between_retained_bridges` | A port moves between two retained bridges and back by rollback, with all interface indices unchanged |
+| `test_combined_vlan_stp_and_membership_recovery` | Failed combined VLAN ID, STP and membership change |
 
 Recovery has separate real-networkd scenarios. Run them only on that same kind
 of disposable VM:
@@ -314,4 +577,5 @@ in-process seams after native mutation:
   revision remain, and no failure row is added.
 
 These tests do not prove DHCP lease acquisition, external reachability,
-crash/power-loss recovery, or recovery from an indeterminate SQLite commit.
+crash/power-loss recovery, recovery from an indeterminate SQLite commit, or
+behavior while another privileged process changes links concurrently.

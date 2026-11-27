@@ -6,43 +6,32 @@ from dataclasses import replace
 
 import pytest
 import yaml
+from fake_network_host import FakeHostRuntime, FakeNetworkHost, delete
 from kavernis.backends import networkd
 from kavernis.backends.network_runtime import (
     RuntimeLink,
     RuntimeVerificationError,
 )
 from kavernis.core import network as core
+from kavernis.core.network_transition import UnsupportedNetworkTransition
 from kavernis.state.models import ApplyOutcomeKind
 from kavernis.state.sqlite import StateStoreError
 from network_helpers import service, write_desired
 
 
 @pytest.fixture
-def native(monkeypatch):
-    original = subprocess.run
-    calls = []
-    links = {"eth1", "enp1s0"}
+def host(monkeypatch, tmp_path):
+    """In-memory kernel/networkd model; other commands keep the unit guard."""
+    host = FakeNetworkHost(
+        tmp_path / "networkd", ("eth1", "enp1s0"), fallback=subprocess.run
+    )
+    monkeypatch.setattr(subprocess, "run", host.run)
+    return host
 
-    def run(args, **kwargs):
-        if args[0] == "networkctl":
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 0)
-        if args[0] == "ip":
-            calls.append(args)
-            if args[1:6] == ["-j", "-d", "link", "show", "dev"]:
-                name = args[-1]
-                return subprocess.CompletedProcess(
-                    args, 0 if name in links else 1, "", "Cannot find device"
-                )
-            if args[1:3] == ["link", "add"]:
-                links.add(args[args.index("name") + 1])
-            elif args[1:3] == ["link", "delete"]:
-                links.discard(args[-1])
-            return subprocess.CompletedProcess(args, 0)
-        return original(args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", run)
-    return calls
+@pytest.fixture
+def native(host):
+    return host.calls
 
 
 def artifacts(state):
@@ -377,60 +366,192 @@ def test_missing_applied_history_prevents_native_changes(tmp_path, monkeypatch, 
     )
 
 
+def add_device(state, device):
+    data = yaml.safe_load(state.paths.devices_path.read_text())
+    data["devices"] = [d for d in data["devices"] if d["id"] != device["id"]]
+    data["devices"].append(device)
+    state.paths.devices_path.write_text(yaml.safe_dump(data))
+
+
+def vlan(name, tag=30):
+    return {
+        "id": "vlan",
+        "name": name,
+        "type": "vlan",
+        "vlan": {"parent": "lan-nic", "tag": tag},
+    }
+
+
+def fail_record(*args, **kwargs):
+    raise StateStoreError("write failed")
+
+
 def test_leftover_new_virtual_device_is_not_reported_as_recovered(
-    tmp_path, monkeypatch, native
+    tmp_path, monkeypatch, host
 ):
     state = service(tmp_path)
+    state.inspector = FakeHostRuntime(host)
     write_desired(state.paths.interfaces_path.parent)
     state.apply()
-    data = yaml.safe_load(state.paths.devices_path.read_text())
-    data["devices"].append(
-        {
-            "id": "vlan",
-            "name": "vlan30",
-            "type": "vlan",
-            "vlan": {"parent": "lan-nic", "tag": 30},
-        }
-    )
-    state.paths.devices_path.write_text(yaml.safe_dump(data))
-    original = state.inspector.inspect
-    created = False
+    previous = state.store.get_domain_state("network")
+    add_device(state, vlan("vlan30"))
 
-    def inspect(timeout):
-        nonlocal created
-        snap = original(timeout)
-        created |= (state.paths.networkd_path / "10-kavernis-vlan.netdev").exists()
-        if created:
-            snap = replace(
-                snap,
-                links=(
-                    *snap.links,
-                    RuntimeLink(
-                        "vlan30",
-                        "vlan",
-                        "eth1",
-                        30,
-                        network_file=str(
-                            state.paths.networkd_path / "10-kavernis-vlan.network"
-                        ),
-                        setup_state="configured",
-                    ),
-                ),
-            )
-        return snap
+    def replaced_before_record(*args, **kwargs):
+        # A same-identity link created by someone else is not ours to delete.
+        host.remove("vlan30")
+        host.add_vlan("vlan30", "eth1", 30)
+        fail_record()
 
-    def fail_record(*args, **kwargs):
-        raise StateStoreError("write failed")
+    monkeypatch.setattr(state.store, "record_successful_apply", replaced_before_record)
+    with pytest.raises(StateStoreError) as caught:
+        state.apply()
+    notes = " ".join(caught.value.__notes__)
+    assert delete("vlan30") not in host.calls
+    assert "not proven to be created by this transaction" in notes
+    assert "links with candidate names remain after recovery: vlan30" in notes
+    assert "retired managed virtual device remains: vlan30" in notes
+    assert "restoration verified" not in notes
+    assert not (state.paths.networkd_path / "10-kavernis-vlan.netdev").exists()
+    assert state.store.get_domain_state("network") == previous
 
-    monkeypatch.setattr(state.inspector, "inspect", inspect)
+
+def test_failed_new_vlan_is_removed_and_previous_state_is_verified(
+    tmp_path, monkeypatch, host
+):
+    state = service(tmp_path)
+    state.inspector = FakeHostRuntime(host)
+    write_desired(state.paths.interfaces_path.parent)
+    state.apply()
+    previous = state.store.get_domain_state("network")
+    old_artifacts = artifacts(state)
+    add_device(state, vlan("vlan30"))
     monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
     with pytest.raises(StateStoreError) as caught:
         state.apply()
-    assert ["ip", "link", "delete", "dev", "vlan30"] not in native
-    assert "retired managed virtual device remains: vlan30" in " ".join(
-        caught.value.__notes__
+    notes = " ".join(caught.value.__notes__)
+    assert "removed links created by this transaction: vlan30" in notes
+    assert "required static runtime restoration verified" in notes
+    assert host.deletions() == ["vlan30"]
+    assert set(host.links) == {"eth1", "enp1s0"}
+    assert artifacts(state) == old_artifacts
+    assert state.store.get_domain_state("network") == previous
+    assert (
+        state.store.get_last_apply_outcome("network").kind is ApplyOutcomeKind.FAILURE
     )
-    assert not (state.paths.networkd_path / "10-kavernis-vlan.netdev").exists()
+
+    # Nothing survives to block the next attempt.
+    monkeypatch.undo()
+    monkeypatch.setattr(subprocess, "run", host.run)
+    state.apply()
+    assert state.store.get_domain_state("network") != previous
+    assert host.links["vlan30"]["link"] == "eth1"
+
+
+@pytest.mark.parametrize("tag", [30, 40], ids=["same-tag", "changed-tag"])
+def test_failed_vlan_rename_restores_the_previous_identity(
+    tmp_path, monkeypatch, host, tag
+):
+    state = service(tmp_path)
+    state.inspector = FakeHostRuntime(host)
+    write_desired(state.paths.interfaces_path.parent)
+    add_device(state, vlan("vlan30"))
+    state.apply()
+    previous = state.store.get_domain_state("network")
+    old_artifacts = artifacts(state)
+    revision = state.history.current_revision()
+    add_device(state, vlan("lan30", tag))
+    monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
+    with pytest.raises(StateStoreError) as caught:
+        state.apply()
+    notes = " ".join(caught.value.__notes__)
+    assert "removed links created by this transaction: lan30" in notes
+    assert "required static runtime restoration verified" in notes
+    # The retired identity was deleted by the plan, the candidate by recovery.
+    assert host.deletions() == ["vlan30", "lan30"]
+    assert "lan30" not in host.links
+    assert host.links["vlan30"]["linkinfo"]["info_data"]["id"] == 30
+    assert artifacts(state) == old_artifacts
+    assert state.store.get_domain_state("network") == previous
+
+    # The applied topology matches Linux again, so rollback is not rejected.
+    monkeypatch.undo()
+    monkeypatch.setattr(subprocess, "run", host.run)
+    state.rollback(revision)
+    assert state.store.get_domain_state("network").revision != previous.revision
+
+
+def test_failed_new_bridge_is_removed_and_member_is_released(
+    tmp_path, monkeypatch, host
+):
+    state = service(tmp_path)
+    state.inspector = FakeHostRuntime(host)
+    write_desired(state.paths.interfaces_path.parent)
+    state.paths.interfaces_path.write_text("version: 2\ninterfaces: []\n")
+    state.apply()
+    previous = state.store.get_domain_state("network")
+    add_device(
+        state,
+        {
+            "id": "bridge",
+            "name": "br30",
+            "type": "bridge",
+            "bridge": {"members": ["lan-nic"]},
+        },
+    )
+    monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
+    with pytest.raises(StateStoreError) as caught:
+        state.apply()
+    notes = " ".join(caught.value.__notes__)
+    assert "removed links created by this transaction: br30" in notes
+    assert "required static runtime restoration verified" in notes
+    assert host.deletions() == ["br30"]
+    assert "master" not in host.links["eth1"]
+    assert state.store.get_domain_state("network") == previous
+
+
+def test_unremovable_rename_target_blocks_and_reports_incomplete_recovery(
+    tmp_path, monkeypatch, host
+):
+    state = service(tmp_path)
+    state.inspector = FakeHostRuntime(host)
+    write_desired(state.paths.interfaces_path.parent)
+    add_device(state, vlan("vlan30"))
+    state.apply()
+    previous = state.store.get_domain_state("network")
+    revision = state.history.current_revision()
+    add_device(state, vlan("lan30"))
+
+    def deny(arguments, kwargs):
+        if arguments == delete("lan30"):
+            return subprocess.CompletedProcess(
+                arguments, 1, "", "Operation not permitted"
+            )
+        return None
+
+    host.hooks.append(deny)
+    monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
+    with pytest.raises(StateStoreError) as caught:
+        state.apply()
+    notes = " ".join(caught.value.__notes__)
+    assert "scoped virtual cleanup failed: lan30" in notes
+    assert "Operation not permitted" in notes
+    assert "previous configuration reloaded" in notes  # restoration still attempted
+    assert "links with candidate names remain after recovery: lan30" in notes
+    assert "runtime recovery failed" in notes
+    assert "restoration verified" not in notes
+    assert state.store.get_domain_state("network") == previous
+
+    # Fail closed: neither apply nor rollback proceeds over the drifted runtime.
+    host.hooks.remove(deny)
+    monkeypatch.undo()
+    monkeypatch.setattr(subprocess, "run", host.run)
+    before = list(host.calls)
+    with pytest.raises(UnsupportedNetworkTransition, match="does not match Linux"):
+        state.apply()
+    with pytest.raises(UnsupportedNetworkTransition, match="does not match Linux"):
+        state.rollback(revision)
+    assert host.calls == before
+    assert state.store.get_domain_state("network") == previous
 
 
 def test_network_lock_remains_held_during_verification(tmp_path, monkeypatch, native):

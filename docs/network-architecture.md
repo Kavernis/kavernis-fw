@@ -102,8 +102,9 @@ load and validate desired resources
 ```
 
 A failed native transaction restores prior managed artifacts where possible,
-attempts a reload and verifies the prior required static state when a matching
-applied baseline exists. Failure information is recorded separately. Cancellation
+removes the virtual links it can prove it created, attempts a reload and
+verifies the prior required static state when a matching applied baseline
+exists. Failure information is recorded separately. Cancellation
 is re-raised with recovery details. Runtime verification precedes SQLite success
 recording; a later database failure still triggers recovery and is reported.
 Git, SQLite and Linux are not one atomic transaction. The exact checks and
@@ -139,8 +140,19 @@ Ports becoming standalone on a retained bridge are detached after reload if
 they still belong to that bridge. Networkd creates virtual links and attaches members as
 it processes changed definitions and their dependencies. The backend
 observes Linux and networkd through a typed runtime inspector and core requires
-static verification before success recording. This sequence is unit-tested but
-still requires the gated Debian 13 VM suite for native validation.
+static verification before success recording.
+
+The transition plan carries a backend-neutral `LinkIdentity` (device kind, VLAN
+parent and tag, observed interface index) on every detach and delete. The
+backend re-reads the link and requires that identity immediately before the
+command, and in recovery deletes only links created after its own reload.
+These are userspace checks followed by name-based commands, not atomic
+operations.
+
+The sequence is unit-tested. Its lifecycle and recovery scenarios have passed
+on Debian 13 with systemd-networkd 257 in the gated VM suite; the identity and
+ownership checks added since are awaiting their first native run. The exact
+status is kept in [Debian 13 integration testing](debian13-integration-testing.md#validation-status).
 Dynamic acquisition, reachability and continued management connectivity are not
 verified. Physical device recreation, ambiguous ownership and watchdog recovery
 remain unsupported and fail closed.

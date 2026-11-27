@@ -209,13 +209,17 @@ Apply checks SQLite readiness and the last applied Git topology before native
 mutation, then verifies required static Linux state after native convergence
 before recording success. DHCP/SLAAC acquisition and external connectivity are
 separate from this activation guarantee. Physical device removal/recreation and
-ambiguous ownership are rejected before mutation, including during rollback. A
-failed or interrupted native transaction restores artifacts, removes only
-affected managed virtual identities, reloads the previous topology and performs
-bounded runtime verification where a known baseline exists. This does not
+ambiguous ownership are rejected before mutation, including during rollback.
+Every detach and delete first re-reads the link and requires the identity the
+plan recorded for it, not just its name. A failed or interrupted native
+transaction restores artifacts, removes only the virtual links it can prove it
+created, reloads the previous topology and performs bounded runtime
+verification where a known baseline exists. A link whose ownership cannot be
+proven is left in place and recovery is reported as incomplete. This does not
 guarantee live connectivity recovery. See
 [network application safety](docs/network-application-safety.md) for exact checks,
-recovery limits and integration-test instructions.
+recovery limits, [recovery troubleshooting](docs/network-application-safety.md#recovery-troubleshooting)
+and integration-test instructions.
 
 ## State and recovery
 
@@ -262,9 +266,11 @@ PYTHONPATH=backend .venv/bin/python scripts/generate_network_schemas.py
 ```
 
 Unit tests use temporary configuration, native, history and database paths,
-mocked reloads and explicit runtime observations. Opt-in integration tests require
-an isolated network namespace or an explicitly designated disposable VM; they
-are skipped in the normal test suite.
+mocked reloads and explicit runtime observations. They cannot start host
+network-management commands: a suite-wide guard rejects every subprocess that
+is not explicitly allowed. Opt-in integration tests require an isolated network
+namespace or an explicitly designated disposable VM; they are skipped in the
+normal test suite.
 
 For the automated Debian 13 KVM/libvirt networkd campaign, golden-image setup,
 safety gates and report handling, see [Debian 13 integration testing](docs/debian13-integration-testing.md).

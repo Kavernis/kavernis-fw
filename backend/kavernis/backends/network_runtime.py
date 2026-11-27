@@ -43,6 +43,7 @@ class RuntimeLink:
     carrier: bool | None = None
     bridge_forward_delay: float | None = None  # Seconds per STP stage
     bridge_port_state: str | None = None
+    ifindex: int | None = None  # Kernel object identity while the link exists
 
 
 @dataclass(frozen=True)
@@ -194,6 +195,7 @@ def parse_snapshot(
                 dropins=tuple(network.get("NetworkFileDropins", [])),
                 dynamic_addresses=dynamic.get(item["ifindex"], frozenset()),
                 configured_static_addresses=_configured_static_addresses(network),
+                ifindex=item["ifindex"],
             )
         )
     routes = frozenset(

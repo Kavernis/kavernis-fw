@@ -476,6 +476,15 @@ def test_kernel_dynamic_address_flag_is_preserved_without_claiming_a_lease():
     assert observed.links[2].dynamic_addresses == {"192.0.2.1/24"}
 
 
+def test_snapshot_records_each_kernel_interface_index():
+    observed = parse_snapshot(*json_documents())
+    assert [(link.name, link.ifindex) for link in observed.links] == [
+        ("eth0", 2),
+        ("vlan30", 3),
+        ("br0", 4),
+    ]
+
+
 @pytest.mark.parametrize(
     "phase,carrier,timeout,expected_deadline",
     [

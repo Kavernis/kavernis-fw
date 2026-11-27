@@ -21,9 +21,26 @@ VLAN tag and parent replacement; VLAN rename; bridge membership and STP changes;
 IPv4/IPv6 static addressing and routes; preservation of unrelated VLANs and
 physical links; structural desired-state rollback; recovery after native
 deletion/recreation or runtime verification failure; SQLite pre-commit failure;
-and interruption after an acknowledged SQLite commit. Assertions inspect `ip`
-JSON, `ip -d`, `networkctl`, and the Kavernis runtime inspector, rather than
-treating generated files as proof of activation.
+and interruption after an acknowledged SQLite commit. Recovery cases also cover
+a failed VLAN rename, a failed new VLAN, a failed bridge rename, bridge
+removal and member removal, a combined VLAN/STP/membership change, a port moving
+between two retained bridges, and a foreign link that takes a candidate's name
+before recovery and must be preserved. Assertions inspect `ip` JSON, `ip -d`,
+`networkctl`, and the Kavernis runtime inspector, rather than treating
+generated files as proof of activation.
+
+## Validation status
+
+Results are observations of specific campaigns, not guarantees.
+
+| Suite state | Platform | Result |
+| --- | --- | --- |
+| Before the link-identity and transaction-ownership hardening | Debian 13 (Trixie), systemd-networkd 257, disposable VM | 13 of 13 passed: 7 normal lifecycle, 3 structural recovery, 3 transactional recovery |
+| With that hardening and its eight additional `test_networkd_vm.py` cases | not yet run | none; unit-tested only |
+
+Record a new row only from a campaign's own report directory, with the tested
+revision from `reports/metadata.json`. The cases and what each one exercises
+are listed in [network application safety](network-application-safety.md#observed-native-results).
 
 ## Host prerequisites
 
@@ -126,6 +143,13 @@ management interface before tests start. The fixture devices (`kv-test-*` and
 route is checked to be a different device. Loss of the fixture topology can
 therefore be investigated from the libvirt console.
 
+Each `kv-test-*` case refuses to start if any name it may use already exists,
+including the bridges `kv-test-br`, `kv-test-br2` and `kv-test-brnew` and the
+VLANs `kv-test-renamed` and `kv-test-new`. Teardown runs after a failed case
+too: it removes the `10-kavernis-test-*` artifacts, reloads networkd, deletes
+those three bridge names if present, and deletes the veth pairs, which takes
+every VLAN stacked on them along. It touches no other name.
+
 ## Reports and failures
 
 Every campaign creates a new `network-vm-<run-id>` directory, containing:
@@ -190,6 +214,13 @@ this campaign.
 
 The harness does not build an image from scratch, create a libvirt network,
 test DHCP server behavior, or make qemu-guest-agent mandatory. It needs a
-cloud-init-capable image and DHCP leases visible to libvirt. No Debian 13 VM was
-started by repository-local validation; native results must be reported only
-after an actual campaign has produced its report directory.
+cloud-init-capable image and DHCP leases visible to libvirt. Native results
+must be reported only after an actual campaign has produced its report
+directory; see [Validation status](#validation-status) for what has been run.
+
+The unit suite tests this host wrapper without libvirt, SSH or any network
+tool. `tests/unit/test_network_vm_harness.py` runs it through the audited
+`script_sandbox` fixture, whose private `PATH` holds only fakes, a fixed list
+of benign utilities and tripwires for network-management commands. The guest
+runner `scripts/test-network-vm.sh` and the image preparation script are not
+on the sandbox's list and cannot be executed by a unit test.

@@ -5,6 +5,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fake_network_host import (
+    DELETE,
+    DUMP,
+    RELOAD,
+    STATUS,
+    FakeNetworkHost,
+    delete,
+    detach,
+    inspect,
+)
 from kavernis.backends.networkd import (
     NetworkdApplyError,
     NetworkdConfiguration,
@@ -12,12 +22,14 @@ from kavernis.backends.networkd import (
     validate,
 )
 from kavernis.core.network_transition import (
+    LinkIdentity,
     NetworkTransitionPlan,
     TransitionOperation,
     TransitionOperationKind,
 )
 from kavernis.models.device import (
     BridgeSettings,
+    DeviceKind,
     NetworkDevice,
     PhysicalSettings,
     VLANSettings,
@@ -297,26 +309,12 @@ def test_debian_13_structural_lifecycle_uses_only_systemd_257_commands(
 ):
     from kavernis.backends import networkd
 
-    calls = []
-    links = {"eth0", "vlan100"}
-    descriptions = iter([{"Interfaces": [{"Name": "vlan100"}]}, {"Interfaces": []}])
-
-    def run(arguments, **kwargs):
-        calls.append(arguments)
-        if arguments == ["networkctl", "--json=short", "status", "--all"]:
-            return subprocess.CompletedProcess(
-                arguments, 0, json.dumps(next(descriptions)), ""
-            )
-        if arguments[:5] == ["ip", "-j", "-d", "link", "show"]:
-            name = arguments[-1]
-            return subprocess.CompletedProcess(
-                arguments, 0 if name in links else 1, "", "Cannot find device"
-            )
-        if arguments[:3] == ["ip", "link", "delete"]:
-            links.remove(arguments[-1])
-        return subprocess.CompletedProcess(arguments, 0, "", "")
-
-    monkeypatch.setattr(networkd.subprocess, "run", run)
+    host = FakeNetworkHost(tmp_path, ("eth0",))
+    host.add_bridge("br0")
+    host.add_vlan("vlan100", "eth0", 100, master="br0")
+    host.status_lag = 1  # networkd forgets the deleted link one report later
+    monkeypatch.setattr(networkd.subprocess, "run", host.run)
+    identity = LinkIdentity(DeviceKind.VLAN, "eth0", 100)
     plan = NetworkTransitionPlan(
         (),
         (
@@ -325,12 +323,15 @@ def test_debian_13_structural_lifecycle_uses_only_systemd_257_commands(
                 "vlan",
                 "vlan100",
                 "detach from bridge",
+                previous_master="br0",
+                identity=identity,
             ),
             TransitionOperation(
                 TransitionOperationKind.DELETE,
                 "vlan",
                 "vlan100",
                 "delete old VLAN",
+                identity=identity,
             ),
             TransitionOperation(
                 TransitionOperationKind.RELOAD,
@@ -349,29 +350,30 @@ def test_debian_13_structural_lifecycle_uses_only_systemd_257_commands(
         ("vlan100",),
         ("vlan100",),
     )
-    networkd.apply(
-        NetworkdConfiguration(
-            {"10-kavernis-vlan.network": "[Match]\nName=vlan100\n\n[Network]\n"}
+    model = NetworkModel(
+        (
+            NetworkDevice("parent", "eth0", PhysicalSettings()),
+            NetworkDevice("vlan", "vlan100", VLANSettings("parent", 100)),
         ),
-        tmp_path,
-        transition_plan=plan,
-        model=NetworkModel(
-            (
-                NetworkDevice("parent", "eth0", PhysicalSettings()),
-                NetworkDevice("vlan", "vlan100", VLANSettings("parent", 100)),
-            ),
-            (),
-        ),
+        (),
     )
-    assert calls == [
-        ["ip", "link", "set", "dev", "vlan100", "nomaster"],
-        ["ip", "link", "delete", "dev", "vlan100"],
-        ["ip", "-j", "-d", "link", "show", "dev", "vlan100"],
-        ["networkctl", "--json=short", "status", "--all"],
-        ["ip", "-j", "-d", "link", "show", "dev", "vlan100"],
-        ["networkctl", "--json=short", "status", "--all"],
-        ["ip", "-j", "-d", "link", "show", "dev", "vlan100"],
-        ["networkctl", "reload"],
+    networkd.apply(
+        networkd.generate(model), tmp_path, transition_plan=plan, model=model
+    )
+    assert host.calls == [
+        inspect("vlan100"),  # identity and master, immediately before the detach
+        detach("vlan100"),
+        inspect("vlan100"),  # identity, immediately before the delete
+        DUMP,  # nothing else depends on the link
+        delete("vlan100"),
+        inspect("vlan100"),
+        STATUS,
+        inspect("vlan100"),
+        STATUS,
+        inspect("vlan100"),  # the name is free for the candidate
+        DUMP,  # kernel objects that predate the reload
+        RELOAD,
+        inspect("vlan100"),  # bind the created link to this transaction
     ]
 
 
@@ -380,23 +382,10 @@ def test_structural_recovery_removes_only_plan_owned_virtual_identities(
 ):
     from kavernis.backends import networkd
 
-    calls = []
-    links = {"old0"}
-
-    def run(arguments, **kwargs):
-        calls.append(arguments)
-        if arguments == ["networkctl", "--json=short", "status", "--all"]:
-            return subprocess.CompletedProcess(arguments, 0, '{"Interfaces": []}', "")
-        if arguments[:5] == ["ip", "-j", "-d", "link", "show"]:
-            name = arguments[-1]
-            return subprocess.CompletedProcess(
-                arguments, 0 if name in links else 1, "", "Cannot find device"
-            )
-        if arguments[:3] == ["ip", "link", "delete"]:
-            links.discard(arguments[-1])
-        return subprocess.CompletedProcess(arguments, 0, "", "")
-
-    monkeypatch.setattr(networkd.subprocess, "run", run)
+    host = FakeNetworkHost(tmp_path, ("eth0",))
+    host.add_vlan("old0", "eth0", 5)
+    host.add_vlan("new0", "eth0", 6)  # never requested through the plan
+    monkeypatch.setattr(networkd.subprocess, "run", host.run)
     (tmp_path / "10-kavernis-old.network").write_text(
         "[Match]\nName=old0\n\n[Network]\n"
     )
@@ -408,6 +397,7 @@ def test_structural_recovery_removes_only_plan_owned_virtual_identities(
                 "old",
                 "old0",
                 "replace old virtual",
+                identity=LinkIdentity(DeviceKind.VLAN, "eth0", 5),
             ),
         ),
         ("old0",),
@@ -426,8 +416,8 @@ def test_structural_recovery_removes_only_plan_owned_virtual_identities(
             ),
             verify=lambda: (_ for _ in ()).throw(RuntimeError("verification failed")),
         )
-    assert ["ip", "link", "delete", "dev", "old0"] in calls
-    assert ["ip", "link", "delete", "dev", "new0"] not in calls
+    assert host.deletions() == ["old0"]
+    assert "new0" in host.links
     assert (tmp_path / "10-kavernis-old.network").exists()
     assert not (tmp_path / "10-kavernis-new.network").exists()
 
@@ -437,7 +427,7 @@ def test_structural_recovery_removes_only_plan_owned_virtual_identities(
     [
         (10, False, "scoped virtual cleanup completed"),
         (10, True, "scoped virtual cleanup failed"),
-        (20, False, "replacement identity does not match"),
+        (20, False, "not proven to be created by this transaction"),
     ],
 )
 def test_recovery_validates_replacement_and_reloads_previous_files(
@@ -445,51 +435,45 @@ def test_recovery_validates_replacement_and_reloads_previous_files(
 ):
     from kavernis.backends import networkd
 
-    calls = []
-    links = {"new0"}
-    reloaded = False
+    parent = NetworkDevice("parent", "eth0", PhysicalSettings())
+    old = NetworkModel(
+        (parent, NetworkDevice("new", "new0", VLANSettings("parent", 5))), ()
+    )
+    new = NetworkModel(
+        (parent, NetworkDevice("new", "new0", VLANSettings("parent", 10))), ()
+    )
+    for name, content in networkd.generate(old).files.items():
+        (tmp_path / name).write_text(content)
+        (tmp_path / name).chmod(0o644)
+    host = FakeNetworkHost(tmp_path, ("eth0",))
+    host.add_vlan("new0", "eth0", 5)
 
-    def run(arguments, **kwargs):
-        nonlocal reloaded
-        calls.append(arguments)
-        if arguments == ["networkctl", "--json=short", "status", "--all"]:
-            return subprocess.CompletedProcess(arguments, 0, '{"Interfaces": []}', "")
-        if arguments[:5] == ["ip", "-j", "-d", "link", "show"]:
-            name = arguments[-1]
-            return subprocess.CompletedProcess(
-                arguments,
-                0 if name in links else 1,
-                json.dumps(
-                    [
-                        {
-                            "ifname": "new0",
-                            "link": "eth0",
-                            "linkinfo": {
-                                "info_kind": "vlan",
-                                "info_data": {"id": observed_tag},
-                            },
-                        }
-                    ]
-                ),
-                "Cannot find device",
-            )
-        if arguments[:3] == ["ip", "link", "delete"]:
-            if reloaded and deny_delete:
-                raise subprocess.CalledProcessError(
-                    1, arguments, stderr="permission denied"
-                )
-            links.remove("new0")
-        if arguments == ["networkctl", "reload"] and kwargs["check"]:
-            reloaded = True
-            links.add("new0")
-        return subprocess.CompletedProcess(arguments, 0, "", "")
+    def deny(arguments, kwargs):
+        if deny_delete and arguments == delete("new0") and RELOAD in host.calls:
+            return subprocess.CompletedProcess(arguments, 1, "", "permission denied")
+        return None
 
-    monkeypatch.setattr(networkd.subprocess, "run", run)
+    def fail_verification():
+        if observed_tag != 10:
+            # Another privileged process replaces the candidate behind its name.
+            host.remove("new0")
+            host.add_vlan("new0", "eth0", observed_tag)
+        raise RuntimeError("candidate verification failed")
+
+    host.hooks.append(deny)
+    monkeypatch.setattr(networkd.subprocess, "run", host.run)
     plan = NetworkTransitionPlan(
         (),
         (
             TransitionOperation(
-                TransitionOperationKind.DELETE, "new", "new0", "retire old VLAN"
+                TransitionOperationKind.DELETE,
+                "new",
+                "new0",
+                "retire old VLAN",
+                identity=LinkIdentity(DeviceKind.VLAN, "eth0", 5),
+            ),
+            TransitionOperation(
+                TransitionOperationKind.RELOAD, "networkd", "networkd", "reload"
             ),
             TransitionOperation(
                 TransitionOperationKind.CREATE,
@@ -504,29 +488,22 @@ def test_recovery_validates_replacement_and_reloads_previous_files(
     )
     with pytest.raises(RuntimeError, match="candidate verification failed") as caught:
         networkd.apply(
-            NetworkdConfiguration(
-                {"10-kavernis-new.network": "[Match]\nName=eth0\n\n[Network]\n"}
-            ),
+            networkd.generate(new),
             tmp_path,
             transition_plan=plan,
-            model=NetworkModel(
-                (
-                    NetworkDevice("parent", "eth0", PhysicalSettings()),
-                    NetworkDevice("new", "new0", VLANSettings("parent", 10)),
-                ),
-                (),
-            ),
-            verify=lambda: (_ for _ in ()).throw(
-                RuntimeError("candidate verification failed")
-            ),
+            model=new,
+            verify=fail_verification,
         )
     notes = " ".join(caught.value.__notes__)
     assert message in notes
-    assert calls.count(["ip", "link", "delete", "dev", "new0"]) == (
-        2 if observed_tag == 10 else 1
-    )
+    assert host.calls.count(delete("new0")) == (2 if observed_tag == 10 else 1)
     assert "previous configuration reloaded" in notes
-    assert calls[-1] == ["networkctl", "reload"]
+    assert host.calls.count(RELOAD) == 2
+    restored = observed_tag == 10 and not deny_delete
+    assert host.links["new0"]["linkinfo"]["info_data"]["id"] == (
+        5 if restored else observed_tag
+    )
+    assert ("links with candidate names remain" in notes) == deny_delete
 
 
 def test_attachment_failure_does_not_delete_previously_applied_devices(
@@ -651,18 +628,17 @@ def test_debian_13_initial_bridge_and_vlan_are_created_by_reload(tmp_path, monke
     mgmt.write_text(candidate.files[mgmt.name])
     mgmt.chmod(0o644)
     before = mgmt.stat()
-    calls = []
+    host = FakeNetworkHost(tmp_path, ("eth0", "eth1"))
 
-    def run(args, **kwargs):
-        calls.append(args)
-        if args[0] == "ip":
-            return subprocess.CompletedProcess(args, 1, "", "Cannot find device")
-        assert args == ["networkctl", "reload"]
-        assert "VLAN=vlan100" in (tmp_path / "10-kavernis-nic.network").read_text()
-        assert "Bridge=br0" in (tmp_path / "10-kavernis-vlan.network").read_text()
-        return subprocess.CompletedProcess(args, 0)
+    def loaded(args, kwargs):
+        if args == RELOAD:
+            nic = (tmp_path / "10-kavernis-nic.network").read_text()
+            assert "VLAN=vlan100" in nic
+            assert "Bridge=br0" in (tmp_path / "10-kavernis-vlan.network").read_text()
+        return None
 
-    monkeypatch.setattr(subprocess, "run", run)
+    host.hooks.append(loaded)
+    monkeypatch.setattr(subprocess, "run", host.run)
     networkd.apply(
         candidate,
         tmp_path,
@@ -671,11 +647,16 @@ def test_debian_13_initial_bridge_and_vlan_are_created_by_reload(tmp_path, monke
     )
     assert mgmt.stat().st_ino == before.st_ino
     assert mgmt.stat().st_mtime_ns == before.st_mtime_ns
-    assert calls == [
-        ["ip", "-j", "-d", "link", "show", "dev", "br0"],
-        ["ip", "-j", "-d", "link", "show", "dev", "vlan100"],
-        ["networkctl", "reload"],
+    assert host.calls == [
+        inspect("br0"),
+        inspect("vlan100"),
+        DUMP,
+        RELOAD,
+        inspect("br0"),
+        inspect("vlan100"),
     ]
+    assert host.links["vlan100"]["master"] == "br0"
+    assert not host.mutations()
 
 
 def test_recovery_before_reload_refreshes_deleted_vlan_definition_only(
@@ -702,14 +683,14 @@ def test_recovery_before_reload_refreshes_deleted_vlan_definition_only(
     original_stat = unchanged.stat()
     netdev = tmp_path / "10-kavernis-vlan.netdev"
     original_netdev = netdev.stat()
-    calls = []
+    host = FakeNetworkHost(tmp_path, ("eth0", "eth1"))
+    host.add_vlan("vlan100", "eth0", 100)
 
-    def interrupted(args, **kwargs):
-        calls.append(args)
-        if args[:3] == ["ip", "link", "delete"]:
-            return subprocess.CompletedProcess(args, 0)
+    def interrupted(args, kwargs):
         if args[0] == "ip":
-            raise KeyboardInterrupt()
+            if host.deletions() and args[:4] != DELETE:
+                raise KeyboardInterrupt()
+            return None
         assert not kwargs["check"]
         assert unchanged.stat().st_ino == original_stat.st_ino
         assert unchanged.stat().st_mtime_ns == original_stat.st_mtime_ns
@@ -717,9 +698,10 @@ def test_recovery_before_reload_refreshes_deleted_vlan_definition_only(
         assert {
             name: (tmp_path / name).read_text() for name in baseline.files
         } == baseline.files
-        return subprocess.CompletedProcess(args, 0)
+        return None
 
-    monkeypatch.setattr(subprocess, "run", interrupted)
+    host.hooks.append(interrupted)
+    monkeypatch.setattr(subprocess, "run", host.run)
     with pytest.raises(KeyboardInterrupt) as error:
         networkd.apply(
             networkd.generate(new),
@@ -728,10 +710,12 @@ def test_recovery_before_reload_refreshes_deleted_vlan_definition_only(
             transition_plan=draft_transition(old, new),
         )
     assert "previous configuration reloaded" in " ".join(error.value.__notes__)
-    assert calls == [
-        ["ip", "link", "delete", "dev", "vlan100"],
-        ["ip", "-j", "-d", "link", "show", "dev", "vlan100"],
-        ["networkctl", "reload"],
+    assert host.calls == [
+        inspect("vlan100"),
+        DUMP,
+        delete("vlan100"),
+        inspect("vlan100"),
+        RELOAD,
     ]
 
 
@@ -877,7 +861,7 @@ def test_removed_bridge_member_detaches_only_after_reload(
         elif args == reload:
             assert "Bridge=kv-test-br\n" in member_artifact.read_text()
         elif args == inspect:
-            link = {"ifname": "kv-test-d"}
+            link = {"ifindex": 4, "ifname": "kv-test-d"}
             if master_after_reload is not None:
                 link["master"] = master_after_reload
             return subprocess.CompletedProcess(args, 0, json.dumps([link]))

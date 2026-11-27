@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 from kavernis.backends.network_runtime import NetworkRuntimeSnapshot, RuntimeLink
 from kavernis.core.network_transition import (
+    LinkIdentity,
     TransitionKind,
     TransitionOperationKind,
     UnsupportedNetworkTransition,
@@ -15,6 +16,7 @@ from kavernis.core.network_transition import (
 )
 from kavernis.models.device import (
     BridgeSettings,
+    DeviceKind,
     NetworkDevice,
     PhysicalSettings,
     VLANSettings,
@@ -347,4 +349,94 @@ def test_bridge_port_removal_preserves_phases_for_vlan_replacement():
         (TransitionOperationKind.RELOAD, "networkd"),
         (TransitionOperationKind.DETACH, "eth2"),
         (TransitionOperationKind.CREATE, "vlan30"),
+    ]
+
+
+def test_destructive_operations_carry_the_applied_link_identity():
+    port = NetworkDevice("port", "eth2", PhysicalSettings())
+    bridge = replace(BRIDGE, settings=BridgeSettings(("nic-two", "port", "vlan")))
+    previous = NetworkModel((NIC, NIC2, VLAN, port, bridge), ())
+    desired = NetworkModel(
+        (NIC, NIC2, replace(VLAN, settings=VLANSettings("nic", 40)), port, BRIDGE), ()
+    )
+    observed = NetworkRuntimeSnapshot(
+        (
+            RuntimeLink("eth0", ifindex=2),
+            RuntimeLink("eth1", master="br0", ifindex=3),
+            RuntimeLink("eth2", master="br0", ifindex=4),
+            RuntimeLink("vlan30", "vlan", "eth0", 30, master="br0", ifindex=7),
+            RuntimeLink("br0", "bridge", stp=True, ifindex=8),
+        )
+    )
+
+    planned = plan_transition(previous, desired, observed)
+    assert [
+        (op.kind, op.device_name, op.previous_master, op.identity)
+        for op in planned.operations
+        if op.kind in (TransitionOperationKind.DETACH, TransitionOperationKind.DELETE)
+    ] == [
+        # The applied tag, not the candidate's, identifies the link to retire.
+        (
+            TransitionOperationKind.DETACH,
+            "vlan30",
+            "br0",
+            LinkIdentity(DeviceKind.VLAN, "eth0", 30, 7),
+        ),
+        (
+            TransitionOperationKind.DELETE,
+            "vlan30",
+            None,
+            LinkIdentity(DeviceKind.VLAN, "eth0", 30, 7),
+        ),
+        (
+            TransitionOperationKind.DETACH,
+            "eth2",
+            "br0",
+            LinkIdentity(DeviceKind.PHYSICAL, ifindex=4),
+        ),
+    ]
+    assert all(
+        op.identity is None
+        for op in planned.operations
+        if op.kind
+        not in (TransitionOperationKind.DETACH, TransitionOperationKind.DELETE)
+    )
+
+    # A preview has no observation and therefore no kernel object to bind.
+    drafted = draft_transition(previous, desired)
+    assert [op.identity for op in drafted.operations if op.identity is not None] == [
+        LinkIdentity(DeviceKind.VLAN, "eth0", 30),
+        LinkIdentity(DeviceKind.VLAN, "eth0", 30),
+        LinkIdentity(DeviceKind.PHYSICAL),
+    ]
+
+
+def test_bridge_removal_identifies_the_bridge_and_each_released_member():
+    proposed = replace(
+        PREVIOUS, devices=tuple(d for d in PREVIOUS.devices if d != BRIDGE)
+    )
+    observed = NetworkRuntimeSnapshot(
+        tuple(
+            replace(link, ifindex=index)
+            for index, link in enumerate(OBSERVED.links, start=2)
+        )
+    )
+    plan = plan_transition(PREVIOUS, proposed, observed)
+    assert [
+        (op.kind, op.device_name, op.previous_master, op.identity)
+        for op in plan.operations
+        if op.identity is not None
+    ] == [
+        (
+            TransitionOperationKind.DETACH,
+            "eth1",
+            "br0",
+            LinkIdentity(DeviceKind.PHYSICAL, ifindex=3),
+        ),
+        (
+            TransitionOperationKind.DELETE,
+            "br0",
+            None,
+            LinkIdentity(DeviceKind.BRIDGE, ifindex=5),
+        ),
     ]

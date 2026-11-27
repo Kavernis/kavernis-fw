@@ -11,6 +11,7 @@ from enum import StrEnum
 from kavernis.backends.network_runtime import NetworkRuntimeSnapshot, topology_issues
 from kavernis.models.device import (
     BridgeSettings,
+    DeviceKind,
     NetworkDevice,
     PhysicalSettings,
     VLANSettings,
@@ -48,6 +49,21 @@ class DeviceTransition:
 
 
 @dataclass(frozen=True)
+class LinkIdentity:
+    """Immutable kernel properties a link must still have when it is mutated.
+
+    Detach and delete operations carry the applied identity of their target.
+    ``ifindex`` is bound by :func:`plan_transition` from the observation that
+    validated the applied topology; a draft plan has none.
+    """
+
+    kind: DeviceKind
+    parent: str | None = None  # Linux name of a VLAN's parent
+    vlan_id: int | None = None
+    ifindex: int | None = None
+
+
+@dataclass(frozen=True)
 class TransitionOperation:
     """One ordered, backend-neutral action shown in a live transition plan."""
 
@@ -56,6 +72,7 @@ class TransitionOperation:
     device_name: str
     detail: str
     previous_master: str | None = None
+    identity: LinkIdentity | None = None
 
 
 @dataclass(frozen=True)
@@ -173,10 +190,28 @@ def plan_transition(
                     "existing link whose ownership cannot be established"
                 )
 
+    # Bind each detach/delete target to the kernel object that was just checked
+    # against the applied topology. The backend re-verifies it before mutating.
+    operations = tuple(
+        replace(
+            operation,
+            identity=replace(
+                operation.identity, ifindex=links[operation.device_name].ifindex
+            ),
+        )
+        if operation.identity is not None and operation.device_name in links
+        else operation
+        for operation in draft.operations
+    )
+
     # Apply reaches this point only after every candidate identity was checked
     # against the pre-mutation snapshot. Recovery may therefore clean up only
     # names that were either applied identities or confirmed absent candidates.
-    return replace(draft, recovery_virtual_names=_recovery_names(draft, old, new))
+    return replace(
+        draft,
+        operations=operations,
+        recovery_virtual_names=_recovery_names(draft, old, new),
+    )
 
 
 def draft_transition(
@@ -268,6 +303,8 @@ def _structural_operations(
                     member_id,
                     member.name,
                     f"detach from bridge {bridge.name}",
+                    previous_master=bridge.name,
+                    identity=link_identity(old, member),
                 )
             )
             detached.add(member_id)
@@ -277,6 +314,7 @@ def _structural_operations(
                 identifier,
                 bridge.name,
                 "delete managed bridge before recreation/removal",
+                identity=link_identity(old, bridge),
             )
         )
 
@@ -310,7 +348,8 @@ def _structural_operations(
                 member_id,
                 member.name,
                 f"detach from bridge {bridge.name}",
-                previous_master=bridge.name if retained_as_standalone else None,
+                previous_master=bridge.name,
+                identity=link_identity(old, member),
             )
             if retained_as_standalone:
                 retained_port_detachments.append(operation)
@@ -327,6 +366,8 @@ def _structural_operations(
                     identifier,
                     vlan.name,
                     f"detach from bridge {owner.name}",
+                    previous_master=owner.name,
+                    identity=link_identity(old, vlan),
                 )
             )
         operations.append(
@@ -335,6 +376,7 @@ def _structural_operations(
                 identifier,
                 vlan.name,
                 "delete managed VLAN before recreation/removal",
+                identity=link_identity(old, vlan),
             )
         )
 
@@ -407,6 +449,17 @@ def _structural_operations(
                     )
                 )
     return operations
+
+
+def link_identity(
+    devices: dict[str, NetworkDevice], device: NetworkDevice
+) -> LinkIdentity:
+    """Describe the immutable kernel identity a declared device must have."""
+    if isinstance(device.settings, VLANSettings):
+        return LinkIdentity(
+            device.kind, devices[device.settings.parent].name, device.settings.tag
+        )
+    return LinkIdentity(device.kind)
 
 
 def _bridge_owner(
