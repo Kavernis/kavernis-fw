@@ -92,12 +92,13 @@ out and reports the missing property rather than declaring success.
 
 The default reload timeout and ordinary verification budget are 15 s.
 Verification polls at 100 ms intervals and shares the remaining monotonic budget
-across each inspection. When a managed STP bridge is observed configuring
-without carrier and one of its intended, attached ports is listening or learning,
-the default deadline allows two observed forward delays in addition to the base
-budget. The allowance is measured from verification start and is shared across
-bridges. Linux accepts 2–30 s per stage, giving a maximum default deadline of
-75 s. An explicit `verification_timeout` remains a hard limit. Recovery has its
+across each inspection. When a managed STP bridge in networkd setup state
+`configuring` or `configured` is observed without carrier and one of its
+intended, attached ports is listening or learning, the default deadline allows
+two observed forward delays in addition to the base budget. The allowance is
+measured from verification start and is shared across bridges. Linux accepts
+2–30 s per stage, giving a maximum default deadline of 75 s. An explicit
+`verification_timeout` remains a hard limit. Recovery has its
 own bounded reload and verification budget. Filesystem I/O and the entire
 multi-store operation are not guaranteed to finish within those subprocess
 budgets. `status` retains its existing artifact-drift semantics; it is not a
@@ -128,8 +129,9 @@ Linux counts forwarding ports when selecting bridge carrier. With kernel STP,
 a freshly enabled port can spend the forward delay in listening and again in
 learning, typically 15 s each. A retained forwarding port can keep the bridge
 up while another port joins. Under the generated carrier policy, networkd
-can drop static configuration on carrier loss. On regain it re-evaluates the
-link and requests static configuration again on configuring/configured links.
+can drop static configuration on carrier loss while the setup state remains
+`configured`. On regain it re-evaluates the link and requests static
+configuration again on configuring/configured links.
 IPv6 DAD can add time after carrier returns. [Linux bridge timers](https://docs.kernel.org/networking/bridge.html#bridge-netlink-attributes) · [Linux carrier selection](https://github.com/torvalds/linux/blob/v6.12/net/bridge/br_stp.c#L435-L479) · [networkd carrier handlers](https://github.com/systemd/systemd/blob/v257.13/src/network/networkd-link.c#L1631-L1710)
 
 Version 257 supports `ConfigureWithoutCarrier=` and `IgnoreCarrierLoss=`.
