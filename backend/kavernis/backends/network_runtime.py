@@ -487,12 +487,14 @@ def _stp_wait(model: NetworkModel, snapshot: NetworkRuntimeSnapshot) -> float:
         if not isinstance(device.settings, BridgeSettings) or not device.settings.stp:
             continue
         bridge = links.get(device.name)
+        # Networkd 257 can drop static addresses and routes on carrier loss
+        # while leaving a retained bridge's setup state configured.
         if (
             not bridge
             or bridge.kind != "bridge"
             or not bridge.stp
             or bridge.carrier is not False
-            or bridge.setup_state != "configuring"
+            or bridge.setup_state not in ("configuring", "configured")
             or bridge.bridge_forward_delay is None
             or not 2 <= bridge.bridge_forward_delay <= 30
         ):

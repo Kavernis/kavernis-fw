@@ -485,6 +485,7 @@ def test_snapshot_records_each_kernel_interface_index():
     ]
 
 
+@pytest.mark.parametrize("setup_state", ["configuring", "configured"])
 @pytest.mark.parametrize(
     "phase,carrier,timeout,expected_deadline",
     [
@@ -497,7 +498,7 @@ def test_snapshot_records_each_kernel_interface_index():
     ],
 )
 def test_stp_wait_is_observed_bounded_and_preserves_checks(
-    phase, carrier, timeout, expected_deadline
+    setup_state, phase, carrier, timeout, expected_deadline
 ):
     now = [0.0]
     nic, port, bridge = snapshot().links
@@ -509,8 +510,9 @@ def test_stp_wait_is_observed_bounded_and_preserves_checks(
                 bridge,
                 carrier=carrier,
                 bridge_forward_delay=15,
-                setup_state="configuring",
+                setup_state=setup_state,
                 addresses=frozenset(),
+                configured_static_addresses=frozenset(),
             ),
         )
     )
@@ -525,36 +527,52 @@ def test_stp_wait_is_observed_bounded_and_preserves_checks(
             sleep=lambda t: now.__setitem__(0, now[0] + t),
         )
     assert now[0] == expected_deadline
-    assert f"vlan30={phase}" in str(caught.value)
+    message = str(caught.value)
+    if setup_state == "configuring":
+        assert "setup configuring" in message
+        assert f"vlan30={phase}" in message
     for detail in (
-        "setup configuring",
-        "missing static address",
+        "missing static address 192.0.2.1/24",
+        "missing static address 2001:db8::1/64",
         "missing static route",
     ):
-        assert detail in str(caught.value)
+        assert detail in message
 
 
-def test_stp_wait_finishes_when_the_verified_static_state_arrives():
+@pytest.mark.parametrize("setup_state", ["configuring", "configured"])
+def test_stp_wait_finishes_when_the_verified_static_state_arrives(setup_state):
     now = [0.0]
     ready = snapshot()
     nic, vlan, bridge = ready.links
-    waiting = NetworkRuntimeSnapshot(
+    waiting_bridge = replace(
+        bridge,
+        carrier=False,
+        bridge_forward_delay=15,
+        setup_state=setup_state,
+        addresses=frozenset(),
+        configured_static_addresses=frozenset(),
+    )
+    listening = NetworkRuntimeSnapshot(
+        (nic, replace(vlan, bridge_port_state="listening"), waiting_bridge)
+    )
+    learning = NetworkRuntimeSnapshot(
+        (nic, replace(vlan, bridge_port_state="learning"), waiting_bridge)
+    )
+    forwarding = NetworkRuntimeSnapshot(
         (
             nic,
-            replace(vlan, bridge_port_state="learning"),
-            replace(
-                bridge,
-                carrier=False,
-                bridge_forward_delay=10,
-                setup_state="configuring",
-                addresses=frozenset(),
-            ),
+            replace(vlan, bridge_port_state="forwarding"),
+            replace(waiting_bridge, carrier=True, setup_state="configured"),
         )
     )
 
     class Inspector:
         def inspect(self, timeout):
-            return waiting if now[0] < 21 else ready
+            if now[0] < 15:
+                return listening
+            if now[0] < 30:
+                return learning
+            return forwarding if now[0] < 31 else ready
 
     verify_runtime(
         topology(),
@@ -564,4 +582,4 @@ def test_stp_wait_finishes_when_the_verified_static_state_arrives():
         clock=lambda: now[0],
         sleep=lambda t: now.__setitem__(0, now[0] + t),
     )
-    assert now[0] == 21
+    assert now[0] == 31

@@ -6,12 +6,14 @@ Never enable on a developer workstation or an administered router.
 import json
 import os
 import subprocess
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 import yaml
 from kavernis.backends import networkd
+from kavernis.backends.network_runtime import RuntimeRoute, RuntimeVerificationError
 from kavernis.core import network as network_core
 from kavernis.core.network import NetworkStatePaths, NetworkStateService
 from kavernis.core.network_transition import UnsupportedNetworkTransition
@@ -626,14 +628,69 @@ def test_combined_vlan_stp_and_membership_recovery(vm_network, monkeypatch):
     )
     write_devices(state, devices)
 
+    original_verify = network_core.verify_runtime
+    started_at = f"@{int(time.time())}"
+
+    def verify_candidate(*args, **kwargs):
+        # Capture verification failures while the candidate still owns the links.
+        monkeypatch.setattr(network_core, "verify_runtime", original_verify)
+        try:
+            original_verify(*args, **kwargs)
+        except RuntimeVerificationError:
+            journal = (
+                "journalctl",
+                "--no-pager",
+                "-o",
+                "short-monotonic",
+                "--since",
+                started_at,
+            )
+            for diagnostic in (
+                ("networkctl", "--no-pager", "status", "kv-test*"),
+                ("ip", "-j", "-d", "link", "show", "dev", "kv-test-br"),
+                ("ip", "-j", "-d", "link", "show", "master", "kv-test-br"),
+                ("bridge", "-j", "-d", "link", "show"),
+                ("ip", "-j", "addr", "show", "dev", "kv-test-br"),
+                ("ip", "-j", "-4", "route", "show", "dev", "kv-test-br"),
+                ("ip", "-j", "-6", "route", "show", "dev", "kv-test-br"),
+                (*journal, "-u", "systemd-networkd.service"),
+                (*journal, "-k", "--grep=kv-test-"),
+            ):
+                print(f"$ {' '.join(diagnostic)}")
+                try:
+                    result = subprocess.run(
+                        diagnostic,
+                        check=False,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=5,
+                    )
+                    print(result.stdout)
+                except (OSError, subprocess.SubprocessError) as error:
+                    print(error)
+            raise
+
     def fail_before_commit():
-        links = observed_links(state)
-        assert links["kv-test-br"].stp is True
-        assert links["kv-test-vlan"].vlan_id == 40
-        assert links["kv-test-vlan"].master == "kv-test-br"
+        snapshot = state.inspector.inspect(10)
+        links = {link.name: link for link in snapshot.links}
+        bridge = links["kv-test-br"]
+        vlan = links["kv-test-vlan"]
+        assert bridge.ifindex == indices["kv-test-br"]
+        assert bridge.stp is True
+        assert (vlan.parent, vlan.vlan_id, vlan.master) == (
+            "kv-test-a",
+            40,
+            "kv-test-br",
+        )
         assert links["kv-test-d"].master == "kv-test-br"
+        assert {"192.0.2.1/24", "2001:db8::1/64"} <= (
+            bridge.addresses & bridge.configured_static_addresses
+        )
+        assert RuntimeRoute("198.51.100.0/24", None, "kv-test-br") in snapshot.routes
         raise RuntimeError("injected combined precommit failure")
 
+    monkeypatch.setattr(network_core, "verify_runtime", verify_candidate)
     monkeypatch.setattr(state.store, "_before_success_commit", fail_before_commit)
     with pytest.raises(RuntimeError, match="injected combined") as error:
         state.apply()
