@@ -1,6 +1,7 @@
 """Static verification tests; observations are explicit, never host networking."""
 
 import json
+import os
 import subprocess
 from dataclasses import replace
 from ipaddress import ip_interface
@@ -288,6 +289,19 @@ def test_retired_static_values_must_disappear():
     assert sum("retired static route" in issue for issue in issues) == 1
 
 
+def test_retired_managed_virtual_device_must_disappear():
+    before = topology()
+    after = replace(
+        before,
+        devices=(before.devices[0],),
+        interfaces=(),
+        routing=type(before.routing)(),
+    )
+    issues = convergence_issues(after, snapshot(), DIRECTORY, before)
+    assert "retired managed virtual device remains: vlan30" in issues
+    assert "retired managed virtual device remains: br0" in issues
+
+
 def json_documents():
     return [
         [
@@ -297,12 +311,24 @@ def json_documents():
                 "ifname": "vlan30",
                 "link": "eth0",
                 "master": "br0",
-                "linkinfo": {"info_kind": "vlan", "info_data": {"id": 30}},
+                "linkinfo": {
+                    "info_kind": "vlan",
+                    "info_data": {"id": 30},
+                    "info_slave_kind": "bridge",
+                    "info_slave_data": {"state": "learning"},
+                },
             },
             {
                 "ifindex": 4,
                 "ifname": "br0",
-                "linkinfo": {"info_kind": "bridge", "info_data": {"stp_state": 1}},
+                "flags": ["UP"],
+                "linkinfo": {
+                    "info_kind": "bridge",
+                    "info_data": {
+                        "stp_state": 1,
+                        "forward_delay": 15 * os.sysconf("SC_CLK_TCK"),
+                    },
+                },
             },
         ],
         [
@@ -374,6 +400,9 @@ def test_real_json_shapes_normalize_kernel_and_networkd_properties(monkeypatch):
     assert observed.links[1].parent == "eth0"
     assert observed.links[1].vlan_id == 30
     assert observed.links[1].master == "br0"
+    assert observed.links[1].bridge_port_state == "learning"
+    assert observed.links[2].carrier is False
+    assert observed.links[2].bridge_forward_delay == 15
     assert observed.links[2].addresses == {"192.0.2.1/24", "2001:db8::1/64"}
     assert RuntimeRoute("::/0", "fe80::1", "br0", True) in observed.routes
     assert len(observed.routes) == 2
@@ -445,3 +474,112 @@ def test_kernel_dynamic_address_flag_is_preserved_without_claiming_a_lease():
     documents[1][0]["addr_info"][0]["dynamic"] = True
     observed = parse_snapshot(*documents)
     assert observed.links[2].dynamic_addresses == {"192.0.2.1/24"}
+
+
+def test_snapshot_records_each_kernel_interface_index():
+    observed = parse_snapshot(*json_documents())
+    assert [(link.name, link.ifindex) for link in observed.links] == [
+        ("eth0", 2),
+        ("vlan30", 3),
+        ("br0", 4),
+    ]
+
+
+@pytest.mark.parametrize("setup_state", ["configuring", "configured"])
+@pytest.mark.parametrize(
+    "phase,carrier,timeout,expected_deadline",
+    [
+        ("listening", False, None, 45),
+        ("learning", False, None, 45),
+        ("blocking", False, None, 15),
+        ("forwarding", False, None, 15),
+        ("learning", True, None, 15),
+        ("learning", False, 4, 4),
+    ],
+)
+def test_stp_wait_is_observed_bounded_and_preserves_checks(
+    setup_state, phase, carrier, timeout, expected_deadline
+):
+    now = [0.0]
+    nic, port, bridge = snapshot().links
+    waiting = NetworkRuntimeSnapshot(
+        (
+            nic,
+            replace(port, bridge_port_state=phase),
+            replace(
+                bridge,
+                carrier=carrier,
+                bridge_forward_delay=15,
+                setup_state=setup_state,
+                addresses=frozenset(),
+                configured_static_addresses=frozenset(),
+            ),
+        )
+    )
+    with pytest.raises(RuntimeVerificationError) as caught:
+        verify_runtime(
+            topology(),
+            FixedInspector(waiting),
+            DIRECTORY,
+            timeout=timeout,
+            interval=1,
+            clock=lambda: now[0],
+            sleep=lambda t: now.__setitem__(0, now[0] + t),
+        )
+    assert now[0] == expected_deadline
+    message = str(caught.value)
+    if setup_state == "configuring":
+        assert "setup configuring" in message
+        assert f"vlan30={phase}" in message
+    for detail in (
+        "missing static address 192.0.2.1/24",
+        "missing static address 2001:db8::1/64",
+        "missing static route",
+    ):
+        assert detail in message
+
+
+@pytest.mark.parametrize("setup_state", ["configuring", "configured"])
+def test_stp_wait_finishes_when_the_verified_static_state_arrives(setup_state):
+    now = [0.0]
+    ready = snapshot()
+    nic, vlan, bridge = ready.links
+    waiting_bridge = replace(
+        bridge,
+        carrier=False,
+        bridge_forward_delay=15,
+        setup_state=setup_state,
+        addresses=frozenset(),
+        configured_static_addresses=frozenset(),
+    )
+    listening = NetworkRuntimeSnapshot(
+        (nic, replace(vlan, bridge_port_state="listening"), waiting_bridge)
+    )
+    learning = NetworkRuntimeSnapshot(
+        (nic, replace(vlan, bridge_port_state="learning"), waiting_bridge)
+    )
+    forwarding = NetworkRuntimeSnapshot(
+        (
+            nic,
+            replace(vlan, bridge_port_state="forwarding"),
+            replace(waiting_bridge, carrier=True, setup_state="configured"),
+        )
+    )
+
+    class Inspector:
+        def inspect(self, timeout):
+            if now[0] < 15:
+                return listening
+            if now[0] < 30:
+                return learning
+            return forwarding if now[0] < 31 else ready
+
+    verify_runtime(
+        topology(),
+        Inspector(),
+        DIRECTORY,
+        interval=1,
+        clock=lambda: now[0],
+        sleep=lambda t: now.__setitem__(0, now[0] + t),
+    )
+    assert now[0] == 31

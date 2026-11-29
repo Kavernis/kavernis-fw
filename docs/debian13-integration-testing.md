@@ -1,0 +1,226 @@
+# Debian 13 native network integration testing
+
+Kavernis has one native networking test platform: **Debian 13 (Trixie)** with
+`systemd-networkd`. The host harness in this document starts a short-lived KVM
+guest to exercise the real kernel and real networkd. It is intentionally not a
+way to run privileged network tests on a developer workstation.
+
+## What is tested
+
+The guest entry point runs `tests/integration/` with both existing opt-in gates
+set only after it has validated the guest:
+
+```text
+KAVERNIS_DISPOSABLE_NETWORKD_VM=1
+KAVERNIS_RUN_NETNS_TESTS=1
+/run/kavernis-disposable-networkd-test-vm
+```
+
+The real-networkd tests cover creation, deletion and recreation of VLANs;
+VLAN tag and parent replacement; VLAN rename; bridge membership and STP changes;
+IPv4/IPv6 static addressing and routes; preservation of unrelated VLANs and
+physical links; structural desired-state rollback; recovery after native
+deletion/recreation or runtime verification failure; SQLite pre-commit failure;
+and interruption after an acknowledged SQLite commit. Recovery cases also cover
+a failed VLAN rename, a failed new VLAN, a failed bridge rename, bridge
+removal and member removal, a combined VLAN/STP/membership change, a port moving
+between two retained bridges, and a foreign link that takes a candidate's name
+before recovery and must be preserved. Assertions inspect `ip` JSON, `ip -d`,
+`networkctl`, and the Kavernis runtime inspector, rather than treating
+generated files as proof of activation.
+
+## Validation status
+
+Results are observations of specific campaigns, not guarantees.
+
+| Suite state | Platform | Result |
+| --- | --- | --- |
+| Before the link-identity and transaction-ownership hardening | Debian 13 (Trixie), systemd-networkd 257, disposable VM | 13 of 13 passed: 7 normal lifecycle, 3 structural recovery, 3 transactional recovery |
+| With that hardening and its eight additional `test_networkd_vm.py` cases | not yet run | none; unit-tested only |
+
+Record a new row only from a campaign's own report directory, with the tested
+revision from `reports/metadata.json`. The cases and what each one exercises
+are listed in [network application safety](network-application-safety.md#observed-native-results).
+
+## Host prerequisites
+
+Use a Linux KVM host with permission to manage the selected libvirt URI. Install
+`qemu-kvm`, libvirt, `virt-install`, `qemu-utils`, cloud-image-utils (for
+`cloud-localds`), OpenSSH client tools, Git, Python 3, and `timeout`. Ensure an
+existing active libvirt NAT/isolated management network is available (the
+default is `default`). The harness never creates, alters, or deletes a libvirt
+network. It never changes host interfaces, routes, firewall rules, or bridges.
+
+Create a dedicated unprivileged SSH key for the harness and an output directory:
+
+```bash
+ssh-keygen -t ed25519 -f ./kavernis-vm-test-key -N ''
+mkdir -p ./test-results
+```
+
+Do not point `--base-image` at an arbitrary workstation image. It must be an
+immutable, qcow2 Debian 13 golden image prepared below. The runner validates the
+format but cannot establish that a user chose an appropriate base image.
+
+## Prepare the Debian 13 golden image
+
+Create a disposable Debian 13 cloud/golden-image build VM on an isolated libvirt
+network. Boot it once with a temporary management path. Inside **that build VM
+only**, identify its management device and run:
+
+```bash
+sudo ./scripts/prepare-debian13-network-test-image.sh \
+  --management-interface enp1s0 \
+  --yes-this-is-a-disposable-golden-image
+sudo systemctl reboot
+```
+
+Replace `enp1s0` with the actual management device. The preparation script
+refuses non-VMs, non-Debian-13 systems, non-root callers, and omission of the
+explicit acknowledgement. It installs the Python/test/networkd dependencies,
+creates `/etc/systemd/network/10-kavernis-management.network` with DHCP and RA,
+enables `systemd-networkd` and `systemd-resolved` before disabling active
+NetworkManager and ifupdown services. It saves existing ifupdown definitions
+and persistent networkd files under `/var/lib/kavernis/golden-image-network-backup/`
+before neutralizing them, and disables cloud-init network configuration so no
+generated or broad `.network` match can compete with the management policy or
+configure test veths.
+
+Before snapshotting, reconnect over the management path and verify all of:
+
+```bash
+systemctl is-active systemd-networkd
+networkctl list
+ip -j addr
+ip -j route
+networkctl status enp1s0
+systemctl status kavernis-golden-network-verify.service
+cat /var/lib/kavernis/golden-image-network-verify.json
+```
+
+The post-boot service creates the last file only after a reboot-time networkd
+check. Confirm the management interface is selected by
+`/etc/systemd/network/10-kavernis-management.network`, has DHCP/default-route
+connectivity and DNS resolution (`getent hosts deb.debian.org`); neither
+NetworkManager nor `networking.service` may be active. Remove any test-specific
+VLAN/bridge devices before taking the qcow2 snapshot. The image contains the
+root-owned sentinel used by the guest runner; it contains no Kavernis test
+fixtures.
+
+The script deliberately does not prepare the current development host. If a
+transition loses management connectivity, use the VM console, restore the saved
+files from the backup directory, and repair the build VM before snapshotting.
+
+## Run a campaign
+
+Review options first:
+
+```bash
+scripts/run-network-vm-tests.sh --help
+```
+
+Run the current local commit:
+
+```bash
+scripts/run-network-vm-tests.sh \
+  --base-image /path/to/debian13-base.qcow2 \
+  --ssh-key ./kavernis-vm-test-key \
+  --revision HEAD \
+  --output ./test-results
+```
+
+`--revision` is resolved locally with `git rev-parse --verify` before a VM is
+started, then exactly that commit is sent using `git archive`; it does not fetch
+or silently test a remote branch. A local branch name or full commit SHA is also
+accepted. The source archive contains a revision record so guest `metadata.json`
+reports both commit and branch.
+
+The runner uses bounded boot, SSH, test, shutdown, artifact-copy, and cleanup
+timeouts. It discovers the guest address through libvirt's DHCP lease data, not
+an interactive SSH/Teleport session. Golden-image cloud-init records the actual
+management interface before tests start. The fixture devices (`kv-test-*` and
+`kv-rec-*`) are guest-only veth/VLAN/bridge links; the management NIC/default
+route is checked to be a different device. Loss of the fixture topology can
+therefore be investigated from the libvirt console.
+
+Each `kv-test-*` case refuses to start if any name it may use already exists,
+including the bridges `kv-test-br`, `kv-test-br2` and `kv-test-brnew` and the
+VLANs `kv-test-renamed` and `kv-test-new`. Teardown runs after a failed case
+too: it removes the `10-kavernis-test-*` artifacts, reloads networkd, deletes
+those three bridge names if present, and deletes the veth pairs, which takes
+every VLAN stacked on them along. It touches no other name.
+
+## Reports and failures
+
+Every campaign creates a new `network-vm-<run-id>` directory, containing:
+
+```text
+manifest.json                 exact owned domain/overlay/seed identity
+host.log                      provisioning, SSH and cleanup output
+reports/pytest.log
+reports/junit.xml
+reports/network-before.json
+reports/network-after.json
+reports/networkd-journal.log
+reports/metadata.json         revision, Debian/kernel/systemd versions and result
+```
+
+The guest returns pytest's actual nonzero status even if diagnostic collection
+succeeds. Conversely, successful pytest with missing mandatory diagnostics is an
+infrastructure failure. Boot/provisioning, guest-setup, test, guest-connectivity,
+artifact-copy, and cleanup failures have distinct messages in `host.log`.
+
+For failed native runs, retain the domain and its overlay explicitly:
+
+```bash
+scripts/run-network-vm-tests.sh ... --keep-on-failure
+```
+
+The command prints the owned domain and manifest path. Inspect it only through
+the console or `virsh` commands aimed at that exact name. Do not use bulk
+libvirt cleanup. The normal path shuts down, destroys if required, and undefines
+only a domain whose live XML references the exact overlay recorded by the
+current manifest; it then removes only that overlay and seed. It never removes a
+base image, existing domain, pool volume, or libvirt network. Retained runs are
+intentionally manual cleanup work so an investigator cannot accidentally delete
+an unrelated resource.
+
+## Guest runner directly
+
+The host wrapper is the standard entry point. For console recovery on an already
+prepared disposable VM, the root-only guest runner can be invoked as:
+
+```bash
+sudo scripts/test-network-vm.sh \
+  --source /tmp/kavernis-network-vm/source \
+  --output /tmp/kavernis-network-vm/reports \
+  --run-id 20260101T000000Z-0123456789ab
+```
+
+It requires Debian 13, VM detection, the golden-image sentinel, active
+networkd, a separate cloud-init-recorded management interface/default route,
+no pre-existing fixture links, no existing Kavernis artifacts, and all Python
+dependencies before it creates the marker file. It must not be used to bypass
+the existing test guards.
+
+## CI use and limitations
+
+This is suitable for a self-hosted CI runner with KVM/libvirt access: prebuild
+and version the golden image, supply the private SSH key securely, use a
+dedicated active libvirt NAT network, and archive the per-run result directory.
+Public hosted GitHub Actions runners normally do not expose nested KVM/libvirt,
+so they should run unit/static checks while a self-hosted Debian 13 runner runs
+this campaign.
+
+The harness does not build an image from scratch, create a libvirt network,
+test DHCP server behavior, or make qemu-guest-agent mandatory. It needs a
+cloud-init-capable image and DHCP leases visible to libvirt. Native results
+must be reported only after an actual campaign has produced its report
+directory; see [Validation status](#validation-status) for what has been run.
+
+The unit suite tests this host wrapper without libvirt, SSH or any network
+tool. `tests/unit/test_network_vm_harness.py` runs it through the audited
+`script_sandbox` fixture, whose private `PATH` holds only fakes, a fixed list
+of benign utilities and tripwires for network-management commands. The guest
+runner `scripts/test-network-vm.sh` and the image preparation script are not
+on the sandbox's list and cannot be executed by a unit test.

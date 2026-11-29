@@ -1,9 +1,12 @@
 # Kavernis FW
 
 Kavernis is an early-stage, declarative Linux network and firewall management
-project. Its implemented network controller targets Debian Stable and
-systemd-networkd. YAML describes desired state; generated native configuration
-is an implementation artifact.
+project for **Kavernis OS**. The official platform is Debian 13 (Trixie), using
+its systemd 257 `systemd-networkd` package family and Debian-maintained kernel.
+Kavernis is authoritative for appliance system networking; NetworkManager,
+ifupdown and arbitrary-distribution coexistence are not supported. YAML
+describes desired state; generated native configuration is an implementation
+artifact.
 
 **Declare the desired state. Validate it. Understand the change. Apply it safely.**
 
@@ -194,20 +197,29 @@ fields. External changes during editing cause a conflict instead of an overwrite
 Configuration management tools can provision YAML, but must coordinate writes
 with this same lock; arbitrary unlocked writes cannot be made transactional.
 
-`plan` validates and prints the candidate without changing the host. `apply`
-validates before writing, atomically replaces each owned artifact with mode
-`0644`, removes obsolete owned artifacts, and runs `networkctl reload`.
+`plan` validates and prints the candidate plus a structural transition preview
+without changing the host. `apply` validates before writing, atomically replaces
+each owned artifact with mode `0644`, removes obsolete owned artifacts, and
+runs scoped `networkctl`/`ip` lifecycle actions when a managed VLAN or bridge
+must be recreated. Normal supported VLAN and bridge transitions do not require
+a reboot, but may interrupt traffic on the affected interfaces.
 Artifact names are `10-kavernis-<device-id>.network` and, for VLANs and bridges,
 `10-kavernis-<device-id>.netdev`. Unrelated networkd files are left untouched.
-Apply now checks SQLite readiness and the last applied Git topology before native
-mutation, then verifies required static Linux state after reload before recording
-success. DHCP/SLAAC acquisition and external connectivity are separate from this
-activation guarantee. Unsupported device replacement/removal is rejected before
-mutation, including during rollback. A failed or interrupted native transaction
-attempts file restoration, reload and bounded runtime verification where a known
-baseline exists. This does not guarantee live connectivity recovery. See
+Apply checks SQLite readiness and the last applied Git topology before native
+mutation, then verifies required static Linux state after native convergence
+before recording success. DHCP/SLAAC acquisition and external connectivity are
+separate from this activation guarantee. Physical device removal/recreation and
+ambiguous ownership are rejected before mutation, including during rollback.
+Every detach and delete first re-reads the link and requires the identity the
+plan recorded for it, not just its name. A failed or interrupted native
+transaction restores artifacts, removes only the virtual links it can prove it
+created, reloads the previous topology and performs bounded runtime
+verification where a known baseline exists. A link whose ownership cannot be
+proven is left in place and recovery is reported as incomplete. This does not
+guarantee live connectivity recovery. See
 [network application safety](docs/network-application-safety.md) for exact checks,
-recovery limits and integration-test instructions.
+recovery limits, [recovery troubleshooting](docs/network-application-safety.md#recovery-troubleshooting)
+and integration-test instructions.
 
 ## State and recovery
 
@@ -254,9 +266,14 @@ PYTHONPATH=backend .venv/bin/python scripts/generate_network_schemas.py
 ```
 
 Unit tests use temporary configuration, native, history and database paths,
-mocked reloads and explicit runtime observations. Opt-in integration tests require
-an isolated network namespace or an explicitly designated disposable VM; they
-are skipped in the normal test suite.
+mocked reloads and explicit runtime observations. They cannot start host
+network-management commands: a suite-wide guard rejects every subprocess that
+is not explicitly allowed. Opt-in integration tests require an isolated network
+namespace or an explicitly designated disposable VM; they are skipped in the
+normal test suite.
+
+For the automated Debian 13 KVM/libvirt networkd campaign, golden-image setup,
+safety gates and report handling, see [Debian 13 integration testing](docs/debian13-integration-testing.md).
 
 The implementation covers physical/VLAN/bridge devices, logical L3 interfaces,
 existing IP client/addressing modes, static routing, editing, history, state and
