@@ -37,8 +37,10 @@ host as part of running the test suite.
    `*kavernis*` deletion. Files outside the exact managed pattern are unrelated
    to this cleanup and must remain untouched. Resolve any matching symlink or
    non-regular path manually; application deliberately refuses such paths.
-6. Apply the reviewed new configuration using `kavernis apply network`. The normal
-   owned-artifact reconciliation replaces files named by device ID and removes
+6. Apply the reviewed new configuration from the console using
+   `kavernis apply network --confirm`. Initial activation requires acknowledgement
+   because it can interrupt connectivity. The normal owned-artifact reconciliation
+   replaces files named by device ID and removes
    obsolete owned files that are absent from the new candidate. This is ordinary
    artifact cleanup, not filename compatibility or configuration migration. On
    native apply failure, Kavernis attempts to restore the complete prior owned

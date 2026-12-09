@@ -32,13 +32,15 @@ class SQLiteStateStore:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
 
-    def preflight(self, domain: str) -> None:
-        """Check an existing store without migration; initialize only a new store.
+    def preflight(self, domain: str, *, initialize: bool = True) -> bool:
+        """Check an existing store without migration; report whether it exists.
 
         This acquires and releases a SQLite write reservation, not a transaction
         spanning Linux activation. Later writes can still fail.
         """
         if not self.database_path.exists():
+            if not initialize:
+                return False
             self._initialize()
         required = {
             "schema_version": "version",
@@ -108,6 +110,7 @@ class SQLiteStateStore:
                 connection.rollback()
             self.get_domain_state(domain)
             self.get_last_apply_outcome(domain)
+            return True
         except (sqlite3.Error, ValueError, OSError) as error:
             raise StateStoreError(
                 f"Kavernis state preflight failed: {error}"

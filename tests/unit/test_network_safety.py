@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 import yaml
 from fake_network_host import FakeHostRuntime, FakeNetworkHost, delete
+from kavernis import cli
 from kavernis.backends import networkd
 from kavernis.backends.network_runtime import (
     RuntimeLink,
@@ -44,7 +45,7 @@ def test_verification_failure_recovers_without_advancing_applied(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
@@ -66,7 +67,7 @@ def test_verification_failure_recovers_without_advancing_applied(
     with pytest.raises(
         RuntimeVerificationError, match="missing static address"
     ) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert artifacts(state) == old_artifacts
     assert state.store.get_domain_state("network") == previous
     assert "runtime restoration verified" in " ".join(caught.value.__notes__)
@@ -85,7 +86,7 @@ def test_cancellation_restores_artifacts_and_preserves_cause(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
@@ -131,7 +132,7 @@ def test_cancellation_restores_artifacts_and_preserves_cause(
         )
 
     with pytest.raises(cause) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert caught.value is interruption
     assert artifacts(state) == old_artifacts
     assert state.store.get_domain_state("network") == previous
@@ -152,7 +153,7 @@ def test_interruption_preserved_when_recovery_and_outcome_recording_fail(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     interruption = KeyboardInterrupt()
 
@@ -166,7 +167,7 @@ def test_interruption_preserved_when_recovery_and_outcome_recording_fail(
     monkeypatch.setattr(networkd, "_restore", fail)
     monkeypatch.setattr(state.store, "record_failed_apply", fail)
     with pytest.raises(KeyboardInterrupt) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert caught.value is interruption
     notes = " ".join(caught.value.__notes__)
     assert "artifact recovery failed" in notes
@@ -181,7 +182,7 @@ def test_sqlite_preflight_prevents_all_native_mutation(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     revision = state.history.current_revision()
     previous = artifacts(state)
     desired = core.load_network(state.paths).files
@@ -202,7 +203,10 @@ def test_sqlite_preflight_prevents_all_native_mutation(
         core, "apply", lambda *a, **kw: pytest.fail("native apply called")
     )
     with pytest.raises(StateStoreError):
-        state.apply() if operation == "apply" else state.rollback(revision)
+        if operation == "apply":
+            state.apply(confirmed=True)
+        else:
+            state.rollback(revision, confirmed=True)
     assert artifacts(state) == previous
     assert core.load_network(state.paths).files == desired
     assert len(native) == 1
@@ -213,7 +217,7 @@ def test_late_sqlite_failure_recovers_and_records_failure(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
@@ -223,7 +227,7 @@ def test_late_sqlite_failure_recovers_and_records_failure(
 
     monkeypatch.setattr(state.store, "record_successful_apply", fail)
     with pytest.raises(StateStoreError, match="disk full"):
-        state.apply()
+        state.apply(confirmed=True)
     assert artifacts(state) == old_artifacts
     assert state.store.get_domain_state("network") == previous
     assert (
@@ -237,7 +241,7 @@ def test_structural_rollback_executes_lifecycle_before_desired_replacement(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     old_revision = state.history.current_revision()
     device = {"id": "virtual", "name": "virt0", "type": virtual}
     if virtual == "vlan":
@@ -273,7 +277,8 @@ def test_structural_rollback_executes_lifecycle_before_desired_replacement(
         return replace(snap, links=(*snap.links, link))
 
     monkeypatch.setattr(state.inspector, "inspect", observed)
-    state.apply()  # Initial creation must still work, including bridge attachments.
+    # Initial creation must still work, including bridge attachments.
+    state.apply(confirmed=True)
     previous = core.load_network(state.paths).files
     old_artifacts = artifacts(state)
     calls = []
@@ -284,7 +289,7 @@ def test_structural_rollback_executes_lifecycle_before_desired_replacement(
     monkeypatch.setattr(
         networkd.NativeNetworkdOperations, "execute_lifecycle", lifecycle
     )
-    state.rollback(old_revision)
+    state.rollback(old_revision, confirmed=True)
     assert core.load_network(state.paths).files != previous
     assert artifacts(state) != old_artifacts
     assert any(operation.kind.value == "delete" for operation in calls)
@@ -293,10 +298,10 @@ def test_structural_rollback_executes_lifecycle_before_desired_replacement(
 def test_rollback_interruption_reports_changed_desired(tmp_path, monkeypatch, native):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     revision = state.history.current_revision()
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     original = core.verify_runtime
@@ -311,7 +316,7 @@ def test_rollback_interruption_reports_changed_desired(tmp_path, monkeypatch, na
 
     monkeypatch.setattr(core, "verify_runtime", cancel)
     with pytest.raises(KeyboardInterrupt) as caught:
-        state.rollback(revision)
+        state.rollback(revision, confirmed=True)
     assert "rollback desired state already changed" in " ".join(caught.value.__notes__)
     assert "192.168.10.1/24" in state.paths.interfaces_path.read_text()
     assert artifacts(state) == old_artifacts
@@ -324,7 +329,7 @@ def test_rollback_interruption_during_yaml_replacement_restores_desired(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     revision = state.history.current_revision()
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
     before = core.load_network(state.paths).files
@@ -340,7 +345,7 @@ def test_rollback_interruption_during_yaml_replacement_restores_desired(
 
     monkeypatch.setattr(core, "_write_desired_atomically", write)
     with pytest.raises(KeyboardInterrupt) as caught:
-        state.rollback(revision)
+        state.rollback(revision, confirmed=True)
     assert core.load_network(state.paths).files == before
     assert "previous desired resources restored" in " ".join(caught.value.__notes__)
     assert len(native) == 1
@@ -349,7 +354,7 @@ def test_rollback_interruption_during_yaml_replacement_restores_desired(
 def test_missing_applied_history_prevents_native_changes(tmp_path, monkeypatch, native):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = artifacts(state)
     from kavernis.state.history import HistoryError
 
@@ -358,7 +363,7 @@ def test_missing_applied_history_prevents_native_changes(tmp_path, monkeypatch, 
 
     monkeypatch.setattr(state.history, "read_revision", missing)
     with pytest.raises(HistoryError, match="unavailable"):
-        state.apply()
+        state.apply(confirmed=True)
     assert artifacts(state) == previous
     assert len(native) == 1
     assert (
@@ -386,13 +391,34 @@ def fail_record(*args, **kwargs):
     raise StateStoreError("write failed")
 
 
+def test_confirmed_apply_cannot_adopt_an_unowned_link(
+    tmp_path, monkeypatch, capsys, host
+):
+    state = service(tmp_path)
+    state.inspector = FakeHostRuntime(host)
+    write_desired(state.paths.interfaces_path.parent)
+    state.apply(confirmed=True)
+    previous = state.store.get_domain_state("network")
+    old_artifacts = artifacts(state)
+    add_device(state, vlan("vlan30"))
+    host.add_vlan("vlan30", "eth1", 30)
+    calls = host.calls.copy()
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["apply", "network", "--confirm"]) == 1
+    assert "ownership cannot be established" in capsys.readouterr().err
+    assert state.store.get_domain_state("network") == previous
+    assert artifacts(state) == old_artifacts
+    assert host.calls == calls
+
+
 def test_leftover_new_virtual_device_is_not_reported_as_recovered(
     tmp_path, monkeypatch, host
 ):
     state = service(tmp_path)
     state.inspector = FakeHostRuntime(host)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     add_device(state, vlan("vlan30"))
 
@@ -404,7 +430,7 @@ def test_leftover_new_virtual_device_is_not_reported_as_recovered(
 
     monkeypatch.setattr(state.store, "record_successful_apply", replaced_before_record)
     with pytest.raises(StateStoreError) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     notes = " ".join(caught.value.__notes__)
     assert delete("vlan30") not in host.calls
     assert "not proven to be created by this transaction" in notes
@@ -421,13 +447,13 @@ def test_failed_new_vlan_is_removed_and_previous_state_is_verified(
     state = service(tmp_path)
     state.inspector = FakeHostRuntime(host)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     add_device(state, vlan("vlan30"))
     monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
     with pytest.raises(StateStoreError) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     notes = " ".join(caught.value.__notes__)
     assert "removed links created by this transaction: vlan30" in notes
     assert "required static runtime restoration verified" in notes
@@ -442,7 +468,7 @@ def test_failed_new_vlan_is_removed_and_previous_state_is_verified(
     # Nothing survives to block the next attempt.
     monkeypatch.undo()
     monkeypatch.setattr(subprocess, "run", host.run)
-    state.apply()
+    state.apply(confirmed=True)
     assert state.store.get_domain_state("network") != previous
     assert host.links["vlan30"]["link"] == "eth1"
 
@@ -455,14 +481,14 @@ def test_failed_vlan_rename_restores_the_previous_identity(
     state.inspector = FakeHostRuntime(host)
     write_desired(state.paths.interfaces_path.parent)
     add_device(state, vlan("vlan30"))
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     revision = state.history.current_revision()
     add_device(state, vlan("lan30", tag))
     monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
     with pytest.raises(StateStoreError) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     notes = " ".join(caught.value.__notes__)
     assert "removed links created by this transaction: lan30" in notes
     assert "required static runtime restoration verified" in notes
@@ -476,7 +502,7 @@ def test_failed_vlan_rename_restores_the_previous_identity(
     # The applied topology matches Linux again, so rollback is not rejected.
     monkeypatch.undo()
     monkeypatch.setattr(subprocess, "run", host.run)
-    state.rollback(revision)
+    state.rollback(revision, confirmed=True)
     assert state.store.get_domain_state("network").revision != previous.revision
 
 
@@ -487,7 +513,7 @@ def test_failed_new_bridge_is_removed_and_member_is_released(
     state.inspector = FakeHostRuntime(host)
     write_desired(state.paths.interfaces_path.parent)
     state.paths.interfaces_path.write_text("version: 2\ninterfaces: []\n")
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     add_device(
         state,
@@ -500,7 +526,7 @@ def test_failed_new_bridge_is_removed_and_member_is_released(
     )
     monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
     with pytest.raises(StateStoreError) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     notes = " ".join(caught.value.__notes__)
     assert "removed links created by this transaction: br30" in notes
     assert "required static runtime restoration verified" in notes
@@ -516,7 +542,7 @@ def test_unremovable_rename_target_blocks_and_reports_incomplete_recovery(
     state.inspector = FakeHostRuntime(host)
     write_desired(state.paths.interfaces_path.parent)
     add_device(state, vlan("vlan30"))
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     revision = state.history.current_revision()
     add_device(state, vlan("lan30"))
@@ -531,7 +557,7 @@ def test_unremovable_rename_target_blocks_and_reports_incomplete_recovery(
     host.hooks.append(deny)
     monkeypatch.setattr(state.store, "record_successful_apply", fail_record)
     with pytest.raises(StateStoreError) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     notes = " ".join(caught.value.__notes__)
     assert "scoped virtual cleanup failed: lan30" in notes
     assert "Operation not permitted" in notes
@@ -547,9 +573,9 @@ def test_unremovable_rename_target_blocks_and_reports_incomplete_recovery(
     monkeypatch.setattr(subprocess, "run", host.run)
     before = list(host.calls)
     with pytest.raises(UnsupportedNetworkTransition, match="does not match Linux"):
-        state.apply()
+        state.apply(confirmed=True)
     with pytest.raises(UnsupportedNetworkTransition, match="does not match Linux"):
-        state.rollback(revision)
+        state.rollback(revision, confirmed=True)
     assert host.calls == before
     assert state.store.get_domain_state("network") == previous
 
@@ -569,16 +595,14 @@ def test_network_lock_remains_held_during_verification(tmp_path, monkeypatch, na
         original(*args, **kwargs)
 
     monkeypatch.setattr(core, "verify_runtime", verify)
-    state.apply()
+    state.apply(confirmed=True)
     assert verified == [True]
 
 
 def test_cli_reports_interruption_notes_without_claiming_unchanged_desired(
     tmp_path, monkeypatch, capsys
 ):
-    from kavernis import cli
-
-    def cancel(*args):
+    def cancel(*args, **kwargs):
         error = KeyboardInterrupt()
         error.add_note(
             "rollback desired state already changed; runtime recovery failed"
@@ -599,7 +623,7 @@ def test_post_commit_interruption_keeps_verified_native_state(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
     record = state.store.record_successful_apply
@@ -611,7 +635,7 @@ def test_post_commit_interruption_keeps_verified_native_state(
 
     monkeypatch.setattr(state.store, "record_successful_apply", commit_then_interrupt)
     with pytest.raises(KeyboardInterrupt) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert caught.value is interruption
     assert "after verified success was durably recorded" in " ".join(
         interruption.__notes__
@@ -629,7 +653,7 @@ def test_post_commit_interruption_keeps_verified_native_state(
 def test_uncertain_commit_reports_manual_inspection(tmp_path, monkeypatch, native):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
 
     class AmbiguousCommit(sqlite3.Connection):
@@ -642,7 +666,7 @@ def test_uncertain_commit_reports_manual_inspection(tmp_path, monkeypatch, nativ
         lambda: sqlite3.connect(state.paths.database_path, factory=AmbiguousCommit),
     )
     with pytest.raises(StateStoreError, match="acknowledgement") as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert "durable recording outcome is uncertain" in " ".join(caught.value.__notes__)
     assert state.store.get_domain_state("network") == previous
     assert len(native) == 2

@@ -79,7 +79,7 @@ def test_definite_failure_recovers_even_when_state_reads_fail(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     old = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
@@ -97,7 +97,7 @@ def test_definite_failure_recovers_even_when_state_reads_fail(
 
     monkeypatch.setattr(state.store, "record_successful_apply", record)
     with pytest.raises(StateStoreError) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert artifacts(state) == old_artifacts
     assert (
         SQLiteStateStore(state.paths.database_path).get_domain_state("network") == old
@@ -112,7 +112,7 @@ def test_commit_exception_after_durable_write_is_uncertain_not_reverted(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
 
     class LostAcknowledgement(sqlite3.Connection):
@@ -126,7 +126,7 @@ def test_commit_exception_after_durable_write_is_uncertain_not_reverted(
         lambda: sqlite3.connect(state.paths.database_path, factory=LostAcknowledgement),
     )
     with pytest.raises(KeyboardInterrupt) as caught:
-        state.apply()
+        state.apply(confirmed=True)
     assert "outcome is uncertain" in " ".join(caught.value.__notes__)
     assert "192.168.20.1/24" in next(iter(artifacts(state).values())).decode()
     assert (

@@ -30,7 +30,10 @@ def test_plan_network_is_side_effect_free(
     write_network_config(tmp_path)
     configure_paths(monkeypatch, tmp_path)
     assert cli.main(["plan", "network"]) == 0
-    assert "--- 10-kavernis-lan-nic.network" in capsys.readouterr().out
+    result = capsys.readouterr()
+    assert "--- 10-kavernis-lan-nic.network" in result.out
+    assert "Add 10-kavernis-lan-nic.network" in result.err
+    assert "kavernis apply network --confirm" in result.err
     assert not (tmp_path / "history").exists()
     assert not (tmp_path / "state.db").exists()
 
@@ -70,8 +73,9 @@ def test_plan_prints_structural_lifecycle_operations(capsys) -> None:
     assert "may interrupt traffic" in output
 
 
+@pytest.mark.parametrize("confirm", [False, True])
 def test_apply_network_uses_one_network_transaction(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys, confirm
 ) -> None:
     write_network_config(tmp_path)
     configure_paths(monkeypatch, tmp_path)
@@ -80,13 +84,13 @@ def test_apply_network_uses_one_network_transaction(
     )
     applied: list[bool] = []
 
-    def apply(_: NetworkStateService) -> NetworkdConfiguration:
-        applied.append(True)
+    def apply(_: NetworkStateService, *, confirmed: bool) -> NetworkdConfiguration:
+        applied.append(confirmed)
         return candidate
 
     monkeypatch.setattr(NetworkStateService, "apply", apply)
-    assert cli.main(["apply", "network"]) == 0
-    assert applied == [True]
+    assert cli.main(["apply", "network", *(["--confirm"] if confirm else [])]) == 0
+    assert applied == [confirm]
     assert (
         "Configuration activation and static runtime verified"
         in capsys.readouterr().out
@@ -97,6 +101,19 @@ def test_apply_network_uses_one_network_transaction(
 def test_interfaces_is_rejected_as_a_cli_resource(action: str) -> None:
     with pytest.raises(SystemExit, match="2"):
         cli.main([action, "interfaces"])
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["apply", "network", "--conf"],
+        ["rollback", "network", "a" * 40, "--conf"],
+        ["plan", "network", "--confirm"],
+    ],
+)
+def test_confirm_requires_the_exact_flag_on_an_apply_command(command) -> None:
+    with pytest.raises(SystemExit, match="2"):
+        cli.main(command)
 
 
 @pytest.mark.parametrize("resource", ("devices", "interfaces", "routing"))

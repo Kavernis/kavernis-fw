@@ -24,7 +24,8 @@ Apply and rollback now follow these boundaries:
    not a duplicate desired topology.
 3. Classify transitions by device ID/settings/dependencies; check observed Linux
    topology before assuming a managed structural change is safe. Physical kernel
-   devices are never deleted or recreated.
+   devices are never deleted or recreated. Require risk acknowledgement before
+   any potentially disruptive change.
 4. Snapshot desired state, install changed managed artifacts and fsync. Perform
    teardown detaches, delete retired or replaced links and wait until both Linux
    and networkd report their disappearance. Immediately before each of those
@@ -104,6 +105,43 @@ multi-store operation are not guaranteed to finish within those subprocess
 budgets. `status` retains its existing artifact-drift semantics; it is not a
 continuous runtime monitor.
 
+## Acknowledge connectivity risk
+
+```bash
+kavernis plan network
+sudo kavernis apply network --confirm
+sudo kavernis rollback network 9f2ab31 --confirm
+```
+
+`plan network` shows the candidate and lists potentially disruptive changes on
+standard error. `apply network` and `rollback network <revision>` require
+`--confirm` if there are planned live device operations, changes to generated
+networkd files compared with the last successful revision, or managed artifact
+drift to repair. This covers initial activation, static addresses and routes,
+DHCP and SLAAC, and VLAN and bridge operations. Changes to unfamiliar native
+settings also require acknowledgement. No-op plans and changes such as logical
+interface display names or YAML comments can proceed without the option when
+managed artifacts are in sync.
+
+An unacknowledged disruptive operation exits with status 1 and reports the
+affected resources on standard error. The refusal precedes history snapshots,
+rollback YAML replacement, native mutation and outcome recording. Pass
+`--confirm` explicitly in automation when the operator accepts the risk. The
+option works without a terminal, input prompt or confirmation deadline.
+
+Classification covers managed artifacts and planned topology. Kavernis cannot
+identify which interface carries an administrator's connection or predict
+changes in live reachability. Existing networkd reloads can also pick up
+configuration changes outside Kavernis. Keep console access available when
+applying a change that may drop a remote session.
+
+Acknowledgement leaves configuration validation, ownership checks, runtime
+verification and transactional recovery in effect. Technical failures can
+trigger recovery within the apply transaction. A successful apply that
+interrupts remote access remains applied until an administrator changes it or
+requests a manual rollback. Manual rollback validates and reapplies a previous
+desired revision under the same ownership and acknowledgement rules.
+
 ## Supported and rejected transitions
 
 Implemented structural lifecycle operations cover initial VLAN/bridge creation,
@@ -146,9 +184,8 @@ setup state, and the static route. [systemd.network v257](https://github.com/sys
 Deleting a bridge detaches but never deletes its physical members. Changing a
 VLAN parent or tag affects only that VLAN identity; unrelated managed VLANs are
 not included in the transition plan. A `kavernis plan network` preview displays
-the ordered operations and marks a structural operation as potentially
-connectivity-disruptive. It is side-effect free; before a first applied baseline
-exists it is a declarative preview, not proof that physical adoption will pass.
+the ordered operations. Before a first applied baseline exists, the preview is
+declarative and physical adoption is checked during apply.
 
 Rejected before native mutation: retiring, renaming, or recreating a physical
 device declaration; adopting a missing/enslaved/non-physical link; an unowned
@@ -397,8 +434,9 @@ steps 2 to 4, what created it and what depends on it:
 Once the conflicting link has been dealt with by its owner or by that
 deliberate decision, run `networkctl reload` so networkd retries the restored
 definitions, confirm with steps 2 and 4 that the previous devices, memberships,
-addresses and routes are back, and only then run `kavernis apply` or
-`kavernis rollback network <revision>`. If the previous topology cannot be
+addresses and routes are back, and only then run `kavernis apply network` or
+`kavernis rollback network <revision>`, adding `--confirm` if the changes require
+acknowledgement. If the previous topology cannot be
 re-established this way, keep console access and treat the appliance's network
 as unmanaged until it has been rebuilt in a maintenance window.
 
@@ -500,8 +538,11 @@ sudo touch /run/kavernis-disposable-networkd-test-vm
 sudo env KAVERNIS_DISPOSABLE_NETWORKD_VM=1 .venv/bin/pytest -q tests/integration/test_networkd_vm.py -rs
 ```
 
-Each test starts with its own applied baseline, veth pairs and temporary
-YAML/Git/SQLite paths. Select cases with pytest node IDs or `-k`. The
+Each test starts with its own veth pairs and temporary YAML/Git/SQLite paths.
+Select cases with pytest node IDs or `-k`. The static update case checks that
+an unacknowledged address change leaves the artifact, kernel address and
+applied revision intact, then applies the same change with `--confirm` and
+rolls it back. The
 `stp-only` and `stp-and-membership` cases check that the bridge and VLAN
 indices survive apply. The cold-start case exercises initial STP convergence.
 VLAN replacement, bridge membership, removal and injected recovery failures
