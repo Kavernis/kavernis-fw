@@ -40,6 +40,11 @@ from kavernis.config.network import (
     parse_document,
 )
 from kavernis.config.resolver import resolve_network
+from kavernis.core.network_risk import (
+    NetworkApplyRisk,
+    NetworkRiskAcknowledgementRequired,
+    assess_apply_risk,
+)
 from kavernis.core.network_transition import (
     NetworkTransitionPlan,
     draft_transition,
@@ -50,6 +55,7 @@ from kavernis.models.network import NetworkModel
 from kavernis.state.history import DesiredStateHistory
 from kavernis.state.lock import network_lock
 from kavernis.state.models import (
+    AppliedDomainState,
     ApplyCommit,
     ApplyOperationKind,
     ApplyOutcome,
@@ -252,6 +258,9 @@ class NetworkStateService:
         progress = _Progress()
         try:
             yield progress
+        except NetworkRiskAcknowledgementRequired:
+            # A refusal is decided before any apply attempt or history update.
+            raise
         except BaseException as error:
             detail = f"{operation.value} stopped during {progress.phase}; " + (
                 "rollback desired state already changed"
@@ -281,40 +290,57 @@ class NetworkStateService:
                     )
             raise
 
-    def _prepare_transition(
-        self, model: NetworkModel, progress: "_Progress"
-    ) -> tuple[NetworkModel | None, NetworkTransitionPlan]:
-        self.store.preflight(NETWORK_DOMAIN)
-        progress.store_ready = True
-        applied = self.store.get_domain_state(NETWORK_DOMAIN)
-        previous = None
-        if applied is not None:
-            files = {
-                name: self.history.read_revision(applied.revision, name)
-                for name in self.history.file_names(applied.revision)
-            }
-            desired = desired_from_files(
-                files, "previous successfully applied revision"
+    def _applied_baseline(
+        self, applied: AppliedDomainState
+    ) -> tuple[NetworkModel, NetworkdConfiguration]:
+        files = {
+            name: self.history.read_revision(applied.revision, name)
+            for name in self.history.file_names(applied.revision)
+        }
+        previous = _resolve(
+            desired_from_files(files, "previous successfully applied revision")
+        )
+        rendered = generate(previous)
+        if self.backend.artifact_hashes(rendered) != dict(applied.artifact_hashes):
+            raise NetworkdApplyError(
+                "previous applied revision cannot reproduce recorded artifacts; "
+                "cannot safely reconstruct the applied baseline"
             )
-            previous = _resolve(desired)
-            if self.backend.artifact_hashes(generate(previous)) != dict(
-                applied.artifact_hashes
-            ):
-                raise NetworkdApplyError(
-                    "previous applied revision cannot reproduce recorded artifacts; "
-                    "cannot safely reconstruct the applied baseline"
-                )
-        elif self.backend.inspect_artifact_drift({}, self.paths.networkd_path):
+        return previous, rendered
+
+    def _prepare_transition(
+        self,
+        model: NetworkModel,
+        candidate: NetworkdConfiguration,
+        progress: "_Progress",
+        *,
+        confirmed: bool,
+    ) -> tuple[NetworkModel | None, NetworkTransitionPlan, NetworkApplyRisk]:
+        # A first apply always installs at least one device file. Avoid creating
+        # a state database when that initial activation has not been acknowledged.
+        progress.store_ready = self.store.preflight(
+            NETWORK_DOMAIN, initialize=confirmed
+        )
+        applied = (
+            self.store.get_domain_state(NETWORK_DOMAIN)
+            if progress.store_ready
+            else None
+        )
+        previous, rendered = (
+            self._applied_baseline(applied)
+            if applied is not None
+            else (None, NetworkdConfiguration({}))
+        )
+        expected = applied.artifact_hashes if applied is not None else {}
+        drift = self.backend.inspect_artifact_drift(expected, self.paths.networkd_path)
+        if applied is None and drift:
             raise NetworkdApplyError(
                 "managed artifacts exist without an applied baseline; reconcile "
                 "the installation in a controlled maintenance environment"
             )
-        expected = self.backend.artifact_hashes(generate(previous)) if previous else {}
         if any(
-            drift.filename.endswith(".netdev") and drift.filename not in expected
-            for drift in self.backend.inspect_artifact_drift(
-                expected, self.paths.networkd_path
-            )
+            item.filename.endswith(".netdev") and item.filename not in expected
+            for item in drift
         ):
             raise NetworkdApplyError(
                 "unexpected virtual-device artifact has no applied identity; "
@@ -325,11 +351,14 @@ class NetworkStateService:
             model,
             self.inspector.inspect(self._inspection_timeout),
         )
-        return previous, transition_plan
+        risk = assess_apply_risk(
+            rendered.files, candidate.files, transition_plan, drift
+        )
+        return previous, transition_plan, risk
 
     def preview(
         self, desired: NetworkDesiredState
-    ) -> tuple[NetworkdConfiguration, NetworkTransitionPlan]:
+    ) -> tuple[NetworkdConfiguration, NetworkTransitionPlan, NetworkApplyRisk]:
         """Render a side-effect-free transition preview for the operator.
 
         If an applied database already exists, the preview reconstructs its
@@ -339,29 +368,27 @@ class NetworkStateService:
         """
         candidate = plan_network(desired)
         model = _resolve(desired)
-        if not self.paths.database_path.exists():
-            return candidate, draft_transition(None, model)
-        applied = self.store.get_domain_state(NETWORK_DOMAIN)
-        if applied is None:
-            return candidate, draft_transition(None, model)
-        files = {
-            name: self.history.read_revision(applied.revision, name)
-            for name in self.history.file_names(applied.revision)
-        }
-        previous = _resolve(
-            desired_from_files(files, "previous successfully applied revision")
+        applied = (
+            self.store.get_domain_state(NETWORK_DOMAIN)
+            if self.paths.database_path.exists()
+            else None
         )
-        if self.backend.artifact_hashes(generate(previous)) != dict(
-            applied.artifact_hashes
-        ):
-            raise NetworkdApplyError(
-                "previous applied revision cannot reproduce recorded artifacts; "
-                "cannot safely construct a structural plan"
+        if applied is None:
+            transition = draft_transition(None, model)
+            return candidate, transition, assess_apply_risk(
+                {}, candidate.files, transition, ()
             )
-        return candidate, plan_transition(
+        previous, rendered = self._applied_baseline(applied)
+        transition = plan_transition(
             previous,
             model,
             self.inspector.inspect(self._inspection_timeout),
+        )
+        drift = self.backend.inspect_artifact_drift(
+            applied.artifact_hashes, self.paths.networkd_path
+        )
+        return candidate, transition, assess_apply_risk(
+            rendered.files, candidate.files, transition, drift
         )
 
     def _activate(
@@ -426,7 +453,7 @@ class NetworkStateService:
             transition_plan=transition_plan,
         )
 
-    def apply(self) -> NetworkdConfiguration:
+    def apply(self, *, confirmed: bool = False) -> NetworkdConfiguration:
         with (
             self.network_write_transaction(),
             self._operation(ApplyOperationKind.APPLY) as progress,
@@ -435,7 +462,11 @@ class NetworkStateService:
             candidate = plan_network(desired)
             self._require_current(desired.files)
             model = _resolve(desired)
-            previous, transition_plan = self._prepare_transition(model, progress)
+            previous, transition_plan, risk = self._prepare_transition(
+                model, candidate, progress, confirmed=confirmed
+            )
+            if risk.requires_confirmation and not confirmed:
+                raise NetworkRiskAcknowledgementRequired(risk)
             revision = self.history.snapshot(
                 desired.files, "apply network desired state"
             )
@@ -513,7 +544,9 @@ class NetworkStateService:
             for contents in (files.get(filename, b""),)
         )
 
-    def rollback(self, revision: str) -> NetworkdConfiguration:
+    def rollback(
+        self, revision: str, *, confirmed: bool = False
+    ) -> NetworkdConfiguration:
         with (
             self.network_write_transaction(),
             self._operation(ApplyOperationKind.ROLLBACK) as progress,
@@ -532,12 +565,16 @@ class NetworkStateService:
             desired = desired_from_files(files, f"revision {revision}")
             candidate = plan_network(desired)
             model = _resolve(desired)
-            applied_model, transition_plan = self._prepare_transition(model, progress)
+            applied_model, transition_plan, risk = self._prepare_transition(
+                model, candidate, progress, confirmed=confirmed
+            )
             # Do not overwrite an uncommitted desired state during recovery. Its
             # exact bytes and optional-resource presence become a normal immutable
             # desired-state revision, never an applied-state revision.
             outgoing = desired_from_files(previous, "current network configuration")
             plan_network(outgoing)
+            if risk.requires_confirmation and not confirmed:
+                raise NetworkRiskAcknowledgementRequired(risk)
             if self.history.revision_for_contents(previous) is None:
                 self.history.snapshot(
                     previous, "preserve network desired state before rollback"

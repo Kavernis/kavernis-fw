@@ -5,8 +5,10 @@ No test invokes native networking on the host.
 """
 
 import subprocess
+from io import StringIO
 
 import pytest
+from kavernis import cli
 from kavernis.backends import networkd
 from kavernis.core import network as core
 from kavernis.state.history import HistoryError
@@ -34,6 +36,190 @@ def reload_control(monkeypatch):
     return control
 
 
+def test_initial_apply_refusal_creates_no_state(
+    tmp_path, monkeypatch, capsys, reload_control
+):
+    state = service(tmp_path)
+    write_desired(state.paths.interfaces_path.parent)
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["apply", "network"]) == 1
+    result = capsys.readouterr()
+    assert not result.out
+    assert "Add 10-kavernis-lan-nic.network" in result.err
+    assert "No changes applied" in result.err
+    assert not state.paths.database_path.exists()
+    assert not state.paths.history_path.exists()
+    assert not state.paths.networkd_path.exists()
+    assert reload_control["calls"] == 0
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_display_metadata_apply_is_safe(
+    tmp_path, monkeypatch, capsys, reload_control, confirm
+):
+    state = service(tmp_path)
+    write_desired(state.paths.interfaces_path.parent)
+    state.apply(confirmed=True)
+    previous = state.store.get_domain_state("network")
+    path = state.paths.interfaces_path
+    path.write_text(path.read_text() + "# Description: appliance management network\n")
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["plan", "network"]) == 0
+    assert not capsys.readouterr().err
+    assert cli.main(["apply", "network", *(["--confirm"] if confirm else [])]) == 0
+    result = capsys.readouterr()
+    assert "Applied 1 systemd-networkd file(s)." in result.out
+    assert not result.err
+    applied = state.store.get_domain_state("network")
+    assert applied.revision != previous.revision
+    assert applied.artifact_hashes == previous.artifact_hashes
+    assert reload_control["calls"] == 2
+
+
+def test_noninteractive_risky_apply_requires_confirmation(
+    tmp_path, monkeypatch, capsys, reload_control
+):
+    state = service(tmp_path)
+    config_dir = state.paths.interfaces_path.parent
+    write_desired(config_dir)
+    state.apply(confirmed=True)
+    before = state.store.get_domain_state("network")
+    history = state.history_revisions()
+    database = state.paths.database_path.read_bytes()
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    previous_artifact = native.read_bytes()
+    write_desired(config_dir, "192.168.10.254/24")
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+    monkeypatch.setattr("sys.stdin", StringIO())
+
+    assert cli.main(["plan", "network"]) == 0
+    result = capsys.readouterr()
+    assert "--- 10-kavernis-lan-nic.network" in result.out
+    assert "kavernis apply network --confirm" in result.err
+    assert cli.main(["apply", "network"]) == 1
+    result = capsys.readouterr()
+    assert not result.out
+    assert "Potentially disruptive network changes detected" in result.err
+    assert "10-kavernis-lan-nic.network" in result.err
+    assert "-Address=192.168.10.1/24" in result.err
+    assert "+Address=192.168.10.254/24" in result.err
+    assert "loss of remote access" in result.err
+    assert "kavernis apply network --confirm" in result.err
+    assert "No changes applied." in result.err
+    assert reload_control["calls"] == 1
+    assert native.read_bytes() == previous_artifact
+    assert state.paths.database_path.read_bytes() == database
+    assert state.history_revisions() == history
+
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    assert "Applied 1 systemd-networkd file(s)." in capsys.readouterr().out
+    assert reload_control["calls"] == 2
+    assert "Address=192.168.10.254/24" in native.read_text()
+    assert state.store.get_domain_state("network").revision != before.revision
+
+
+def test_noop_intent_with_managed_artifact_drift_requires_confirmation(
+    tmp_path, monkeypatch, capsys, reload_control
+):
+    state = service(tmp_path)
+    write_desired(state.paths.interfaces_path.parent)
+    state.apply(confirmed=True)
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    native.unlink()
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["plan", "network"]) == 0
+    assert "Artifact drift: missing 10-kavernis-lan-nic.network" in (
+        capsys.readouterr().err
+    )
+    assert cli.main(["apply", "network"]) == 1
+    assert not native.exists()
+    assert reload_control["calls"] == 1
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    assert native.exists()
+    assert reload_control["calls"] == 2
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_cli_preserves_desired_validation_errors(
+    tmp_path, monkeypatch, capsys, reload_control, confirm
+):
+    state = service(tmp_path)
+    write_desired(state.paths.interfaces_path.parent, "not-an-address")
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["apply", "network", *(["--confirm"] if confirm else [])]) == 1
+    result = capsys.readouterr()
+    assert not result.out
+    assert "Error:" in result.err
+    assert "not-an-address" in result.err
+    assert "kavernis apply network --confirm" not in result.err
+    assert reload_control["calls"] == 0
+    assert not state.paths.database_path.exists()
+
+
+def test_confirmed_apply_still_validates_native_candidate(
+    tmp_path, monkeypatch, capsys, reload_control
+):
+    state = service(tmp_path)
+    write_desired(state.paths.interfaces_path.parent)
+    state.apply(confirmed=True)
+    before = state.store.get_domain_state("network")
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    previous_artifact = native.read_bytes()
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+    monkeypatch.setattr(
+        core,
+        "plan_network",
+        lambda _: networkd.NetworkdConfiguration({"unsafe.network": "[Network]\n"}),
+    )
+
+    assert cli.main(["apply", "network", "--confirm"]) == 1
+    assert "unsafe networkd filename: unsafe.network" in capsys.readouterr().err
+    assert reload_control["calls"] == 1
+    assert native.read_bytes() == previous_artifact
+    assert state.store.get_domain_state("network") == before
+
+
+def test_risky_rollback_requires_confirmation_before_replacing_desired(
+    tmp_path, monkeypatch, capsys, reload_control
+):
+    state = service(tmp_path)
+    directory = state.paths.interfaces_path.parent
+    write_desired(directory)
+    state.apply(confirmed=True)
+    first = state.history.current_revision()
+    write_desired(directory, "192.168.20.1/24")
+    state.apply(confirmed=True)
+    write_desired(directory, "192.168.30.1/24")
+    outgoing = core.load_network(state.paths).files
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    previous_artifact = native.read_bytes()
+    database = state.paths.database_path.read_bytes()
+    history = state.history_revisions()
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    command = ["rollback", "network", first]
+    assert cli.main(command) == 1
+    warning = capsys.readouterr().err
+    assert f"kavernis rollback network {first} --confirm" in warning
+    assert "-Address=192.168.20.1/24" in warning
+    assert "+Address=192.168.10.1/24" in warning
+    assert core.load_network(state.paths).files == outgoing
+    assert native.read_bytes() == previous_artifact
+    assert state.paths.database_path.read_bytes() == database
+    assert state.history_revisions() == history
+    assert reload_control["calls"] == 2
+
+    assert cli.main([*command, "--confirm"]) == 0
+    assert "Rolled back and applied" in capsys.readouterr().out
+    assert "Address=192.168.10.1/24" in native.read_text()
+    assert len(state.history_revisions()) == len(history) + 2
+    assert reload_control["calls"] == 3
+
+
 def test_apply_cleans_obsolete_owned_artifacts_and_preserves_unrelated(
     tmp_path,
     reload_control,
@@ -41,7 +227,7 @@ def test_apply_cleans_obsolete_owned_artifacts_and_preserves_unrelated(
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
     native = state.paths.networkd_path
-    state.apply()
+    state.apply(confirmed=True)
     (native / "10-kavernis-obsolete.network").write_bytes(b"old\r\n")
     unrelated = {
         "20-other.network": b"unrelated\n",
@@ -50,7 +236,7 @@ def test_apply_cleans_obsolete_owned_artifacts_and_preserves_unrelated(
     }
     for filename, contents in unrelated.items():
         (native / filename).write_bytes(contents)
-    candidate = state.apply()
+    candidate = state.apply(confirmed=True)
     assert set(path.name for path in native.iterdir()) == set(candidate.files) | set(
         unrelated
     )
@@ -69,7 +255,7 @@ def test_failed_apply_restores_exact_artifacts_and_successful_metadata(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.store.get_domain_state("network")
     extra = state.paths.networkd_path / "10-kavernis-obsolete.network"
     extra.write_bytes(b"previous bytes\r\n\xff\n")
@@ -79,7 +265,7 @@ def test_failed_apply_restores_exact_artifacts_and_successful_metadata(
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
     reload_control["fail"] = True
     with pytest.raises(networkd.NetworkdApplyError, match="reload failed"):
-        state.apply()
+        state.apply(confirmed=True)
     assert state.store.get_domain_state("network") == first
     assert {
         path.name: path.read_bytes() for path in state.paths.networkd_path.iterdir()
@@ -98,12 +284,12 @@ def test_rollback_rebuilds_desired_state_and_preserves_history(
     state = service(tmp_path)
     directory = state.paths.interfaces_path.parent
     write_desired(directory)
-    first_candidate = state.apply()
+    first_candidate = state.apply(confirmed=True)
     first = state.history.current_revision()
     write_desired(directory, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     second = state.history.current_revision()
-    restored = state.rollback(first)
+    restored = state.rollback(first, confirmed=True)
     assert restored == first_candidate
     revisions = state.history_revisions()
     assert len(revisions) == 3
@@ -123,15 +309,15 @@ def test_rollback_preserves_unapplied_desired_state_before_replacing_it(
     state = service(tmp_path)
     directory = state.paths.interfaces_path.parent
     write_desired(directory)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     assert first is not None
     write_desired(directory, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     write_desired(directory, "192.168.30.1/24")
     outgoing = core.load_network(state.paths).files
 
-    state.rollback(first)
+    state.rollback(first, confirmed=True)
 
     revisions = state.history_revisions()
     preserved = next(
@@ -152,11 +338,11 @@ def test_rollback_preserves_optional_routing_file_presence(
     write_desired(directory)
     if routing_exists:
         state.paths.routing_path.unlink()
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     assert first is not None
     write_desired(directory, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     if routing_exists:
         state.paths.routing_path.write_text(
             "version: 2\ngateways: []\nroutes: []\n# new\n"
@@ -165,7 +351,7 @@ def test_rollback_preserves_optional_routing_file_presence(
         state.paths.routing_path.unlink()
     outgoing = core.load_network(state.paths).files
 
-    state.rollback(first)
+    state.rollback(first, confirmed=True)
 
     preserved = next(
         item
@@ -181,7 +367,7 @@ def test_invalid_outgoing_desired_state_aborts_rollback_before_replacement(
     state = service(tmp_path)
     directory = state.paths.interfaces_path.parent
     write_desired(directory)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     assert first is not None
     state.paths.interfaces_path.write_text(
@@ -191,7 +377,7 @@ def test_invalid_outgoing_desired_state_aborts_rollback_before_replacement(
     calls = reload_control["calls"]
 
     with pytest.raises(ValueError, match="does not exist"):
-        state.rollback(first)
+        state.rollback(first, confirmed=True)
     assert state.paths.interfaces_path.read_bytes() == outgoing
     assert reload_control["calls"] == calls
 
@@ -202,13 +388,13 @@ def test_rollback_does_not_snapshot_outgoing_state_already_at_history_head(
     state = service(tmp_path)
     directory = state.paths.interfaces_path.parent
     write_desired(directory)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     assert first is not None
     write_desired(directory, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
 
-    state.rollback(first)
+    state.rollback(first, confirmed=True)
 
     assert all(
         item.message != "preserve network desired state before rollback"
@@ -222,11 +408,11 @@ def test_failed_outgoing_snapshot_aborts_rollback_before_desired_replacement(
     state = service(tmp_path)
     directory = state.paths.interfaces_path.parent
     write_desired(directory)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     assert first is not None
     write_desired(directory, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     write_desired(directory, "192.168.30.1/24")
     outgoing = core.load_network(state.paths).files
     calls = reload_control["calls"]
@@ -236,7 +422,7 @@ def test_failed_outgoing_snapshot_aborts_rollback_before_desired_replacement(
 
     monkeypatch.setattr(state.history, "snapshot", fail_snapshot)
     with pytest.raises(HistoryError, match="cannot preserve"):
-        state.rollback(first)
+        state.rollback(first, confirmed=True)
     assert core.load_network(state.paths).files == outgoing
     assert reload_control["calls"] == calls
 
@@ -248,15 +434,15 @@ def test_failed_native_rollback_keeps_attempted_desired_and_previous_applied(
     state = service(tmp_path)
     directory = state.paths.interfaces_path.parent
     write_desired(directory)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     write_desired(directory, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     artifacts = {p.name: p.read_bytes() for p in state.paths.networkd_path.iterdir()}
     reload_control["fail"] = True
     with pytest.raises(networkd.NetworkdApplyError):
-        state.rollback(first)
+        state.rollback(first, confirmed=True)
     assert "192.168.10.1/24" in state.paths.interfaces_path.read_text()
     assert state.store.get_domain_state("network") == previous
     assert len(state.history_revisions()) == 3
@@ -278,7 +464,7 @@ def test_invalid_historical_topology_never_replaces_current_files(
     )
     revision = state.history.snapshot(bad, "invalid topology")
     with pytest.raises(ValueError, match="does not exist"):
-        state.rollback(revision)
+        state.rollback(revision, confirmed=True)
     assert core.load_network(state.paths).files == current.files
     assert reload_control["calls"] == 0
 
@@ -292,10 +478,10 @@ def test_pre_activation_rollback_failure_restores_desired_snapshot(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     first = state.history.current_revision()
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
-    state.apply()
+    state.apply(confirmed=True)
     previous = core.load_network(state.paths).files
     applied = state.store.get_domain_state("network")
     calls = reload_control["calls"]
@@ -320,7 +506,7 @@ def test_pre_activation_rollback_failure_restores_desired_snapshot(
         monkeypatch.setattr(state.history, "snapshot", snapshot)
         error_type = HistoryError
     with pytest.raises(error_type):
-        state.rollback(first)
+        state.rollback(first, confirmed=True)
     assert core.load_network(state.paths).files == previous
     assert state.store.get_domain_state("network") == applied
     assert reload_control["calls"] == calls
@@ -333,7 +519,7 @@ def test_applied_metadata_failure_is_reported_after_native_success(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
 
@@ -342,7 +528,7 @@ def test_applied_metadata_failure_is_reported_after_native_success(
 
     monkeypatch.setattr(state.store, "record_successful_apply", fail)
     with pytest.raises(StateStoreError, match="metadata write failed"):
-        state.apply()
+        state.apply(confirmed=True)
     assert state.store.get_domain_state("network") == previous
     assert (
         "192.168.10.1/24"
@@ -366,7 +552,7 @@ def test_external_change_during_planning_aborts_before_snapshot_or_apply(
 
     monkeypatch.setattr(core, "plan_network", plan)
     with pytest.raises(core.DesiredStateChangedError):
-        state.apply()
+        state.apply(confirmed=True)
     assert not state.paths.history_path.exists()
     assert not state.paths.database_path.exists()
     assert reload_control["calls"] == 0

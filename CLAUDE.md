@@ -265,7 +265,18 @@ Prefer safe APIs over shell execution. When subprocess execution is necessary, u
 
 ## 8. Testing
 
-Behavioral changes MUST include appropriate tests.
+Behavioral changes MUST include appropriate unit tests. Bug fixes SHOULD
+include regression tests.
+
+Run focused tests relevant to changed code during development. Do not
+systematically rerun the full unit suite, Ruff and mypy after every minor change.
+[GitHub Actions CI](.github/workflows/ci.yml) runs the full unit suite
+(`python -m pytest -q tests/unit/`), Ruff (`python -m ruff check .`) and mypy
+(`python -m mypy`) on pull requests targeting `main` and pushes to `main`.
+It uses GitHub-hosted `ubuntu-latest` runners with a Debian 13 Trixie container
+(`python:3.13-trixie`) and installs the project with its development dependencies.
+Inspect the GitHub Actions results and fix failures before proposing a merge.
+Claim a check passed only after it ran and you inspected its results.
 
 Unit tests should cover:
 
@@ -278,9 +289,10 @@ Unit tests should cover:
 
 Backend generation tests MUST NOT modify the developer's host networking or firewall.
 
-Integration tests may invoke native validation tools in controlled/disposable environments.
-
-Bug fixes SHOULD include a regression test whenever practical.
+Native Debian 13 integration tests run separately from GitHub Actions.
+Execute privileged network integration tests only inside disposable, isolated
+VMs. Never execute disruptive native network lifecycle tests on the developer's
+host or GitHub-hosted CI runners.
 
 ## 9. Scope Discipline
 

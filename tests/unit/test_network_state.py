@@ -27,7 +27,7 @@ def test_network_apply_records_network_state_and_detects_all_file_changes(
 
     monkeypatch.setattr(network_core, "apply", install)
     desired = load_network(state_service.paths)
-    state_service.apply()
+    state_service.apply(confirmed=True)
     state = state_service.store.get_domain_state(NETWORK_DOMAIN)
     assert state is not None
     assert state_service.status(desired.files).kind is NetworkStatusKind.IN_SYNC
@@ -57,7 +57,7 @@ def test_failed_network_apply_keeps_previous_network_revision(
         callbacks["record"]()
 
     monkeypatch.setattr(network_core, "apply", install)
-    state_service.apply()
+    state_service.apply(confirmed=True)
     previous = state_service.store.get_domain_state(NETWORK_DOMAIN)
     assert previous is not None
     write_desired(tmp_path / "etc/network", "192.168.20.1/24")
@@ -69,7 +69,7 @@ def test_failed_network_apply_keeps_previous_network_revision(
         ),
     )
     with pytest.raises(NetworkdApplyError):
-        state_service.apply()
+        state_service.apply(confirmed=True)
     assert state_service.store.get_domain_state(NETWORK_DOMAIN) == previous
     outcome = state_service.status(load_network(state_service.paths).files).last_outcome
     assert outcome is not None
@@ -91,7 +91,7 @@ def test_status_keeps_failed_apply_visible_when_artifacts_are_in_sync(
         callbacks["record"]()
 
     monkeypatch.setattr(network_core, "apply", install)
-    state_service.apply()
+    state_service.apply(confirmed=True)
     monkeypatch.setattr(
         network_core,
         "apply",
@@ -100,7 +100,7 @@ def test_status_keeps_failed_apply_visible_when_artifacts_are_in_sync(
         ),
     )
     with pytest.raises(NetworkdApplyError):
-        state_service.apply()
+        state_service.apply(confirmed=True)
 
     status = state_service.status(load_network(state_service.paths).files)
     assert status.kind is NetworkStatusKind.IN_SYNC
@@ -114,7 +114,7 @@ def test_later_successful_apply_replaces_failed_outcome(
     state_service = service(tmp_path)
     write_desired(tmp_path / "etc/network")
     monkeypatch.setattr(network_core, "apply", fake_activation)
-    state_service.apply()
+    state_service.apply(confirmed=True)
     write_desired(tmp_path / "etc/network", "192.168.20.1/24")
     monkeypatch.setattr(
         network_core,
@@ -124,9 +124,9 @@ def test_later_successful_apply_replaces_failed_outcome(
         ),
     )
     with pytest.raises(NetworkdApplyError):
-        state_service.apply()
+        state_service.apply(confirmed=True)
     monkeypatch.setattr(network_core, "apply", fake_activation)
-    state_service.apply()
+    state_service.apply(confirmed=True)
 
     status = state_service.status(load_network(state_service.paths).files)
     assert status.last_outcome is not None
@@ -139,12 +139,12 @@ def test_network_rollback_restores_all_desired_files(
     state_service = service(tmp_path)
     monkeypatch.setattr(network_core, "apply", fake_activation)
     write_desired(tmp_path / "etc/network")
-    state_service.apply()
+    state_service.apply(confirmed=True)
     first = state_service.store.get_domain_state(NETWORK_DOMAIN)
     assert first is not None
     write_desired(tmp_path / "etc/network", "192.168.20.1/24")
-    state_service.apply()
-    state_service.rollback(first.revision)
+    state_service.apply(confirmed=True)
+    state_service.rollback(first.revision, confirmed=True)
     assert "192.168.10.1/24" in state_service.paths.interfaces_path.read_text()
     assert state_service.paths.devices_path.exists()
     assert state_service.paths.routing_path.exists()

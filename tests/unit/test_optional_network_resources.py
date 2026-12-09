@@ -127,7 +127,7 @@ def test_history_and_rollback_preserve_absent_optional_files(
     from network_helpers import fake_activation
 
     monkeypatch.setattr(network_core, "apply", fake_activation)
-    state_service.apply()
+    state_service.apply(confirmed=True)
     first = state_service.store.get_domain_state("network")
     assert first is not None
 

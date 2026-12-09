@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from kavernis import cli
 from kavernis.backends import networkd
 from kavernis.backends.network_runtime import RuntimeRoute, RuntimeVerificationError
 from kavernis.core import network as network_core
@@ -155,7 +156,7 @@ def vm_network(tmp_path, request):
             command("ip", "link", "set", peer, "up")
         cleanup.callback(clean_bridges)
         cleanup.callback(clean_networkd)
-        state.apply()
+        state.apply(confirmed=True)
         yield state
 
 
@@ -195,14 +196,28 @@ def recovery_report(error):
     return " ".join(error.value.__notes__)
 
 
-def test_static_update_and_rollback(vm_network):
+def test_static_update_and_rollback(vm_network, monkeypatch, capsys):
     state = vm_network
-    first = state.store.get_domain_state("network").revision
+    before = state.store.get_domain_state("network")
+    first = before.revision
+    native = state.paths.networkd_path / "10-kavernis-test-bridge.network"
+    previous_artifact = native.read_bytes()
     interfaces = yaml.safe_load(state.paths.interfaces_path.read_text())
     interfaces["interfaces"][0]["ipv4"]["address"] = "192.0.3.1/24"
     state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
-    state.apply()
-    state.rollback(first)
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["apply", "network"]) == 1
+    assert "kavernis apply network --confirm" in capsys.readouterr().err
+    assert state.store.get_domain_state("network") == before
+    assert native.read_bytes() == previous_artifact
+    addresses = observed_links(state)["kv-test-br"].addresses
+    assert "192.0.2.1/24" in addresses
+    assert "192.0.3.1/24" not in addresses
+
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    assert "192.0.3.1/24" in observed_links(state)["kv-test-br"].addresses
+    state.rollback(first, confirmed=True)
     assert "192.0.2.1/24" in observed_links(state)["kv-test-br"].addresses
 
 
@@ -214,22 +229,22 @@ def test_vlan_replacement_rename_and_rollback(vm_network):
     vlan = devices["test-vlan"]
     vlan["vlan"]["tag"] = 40
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     assert observed_links(state)["kv-test-vlan"].vlan_id == 40
 
     vlan["vlan"]["parent"] = "test-nic-two"
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     assert observed_links(state)["kv-test-vlan"].parent == "kv-test-c"
 
     vlan["name"] = "kv-test-renamed"
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     links = observed_links(state)
     assert "kv-test-vlan" not in links
     assert links["kv-test-renamed"].master == "kv-test-br"
 
-    state.rollback(first)
+    state.rollback(first, confirmed=True)
     links = observed_links(state)
     assert "kv-test-renamed" not in links
     assert links["kv-test-vlan"].vlan_id == 30
@@ -247,11 +262,11 @@ def test_bridge_membership(vm_network):
     member_index = ifindex("kv-test-d")
     members.append("test-nic-three")
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     assert observed_links(state)["kv-test-d"].master == "kv-test-br"
     members.remove("test-nic-three")
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     links = observed_links(state)
     assert links["kv-test-d"].master is None
     assert links["kv-test-vlan"].master == "kv-test-br"
@@ -275,13 +290,14 @@ def test_bridge_stp_in_place(vm_network, add_port):
     if add_port:
         bridge["members"].append("test-nic-three")
     write_devices(state, devices)
-    state.apply()  # Verifies both addresses, the route and networkd setup.
+    # Verifies both addresses, the route and networkd setup.
+    state.apply(confirmed=True)
     links = observed_links(state)
     assert links["kv-test-br"].stp is True
     assert links["kv-test-d"].master == ("kv-test-br" if add_port else None)
     assert links["kv-test-vlan"].master == "kv-test-br"
     assert {name: ifindex(name) for name in indices} == indices
-    state.rollback(first)
+    state.rollback(first, confirmed=True)
     assert observed_links(state)["kv-test-br"].stp is False
     assert ifindex("kv-test-br") == indices["kv-test-br"]
 
@@ -323,7 +339,7 @@ def test_vlan_recovery(vm_network, monkeypatch, after_reload):
             networkd.NativeNetworkdOperations, "execute_lifecycle", fail_after_delete
         )
     with pytest.raises(RuntimeError, match="injected failure") as error:
-        state.apply()
+        state.apply(confirmed=True)
     assert "required static runtime restoration verified" in " ".join(
         error.value.__notes__
     )
@@ -342,7 +358,7 @@ def test_virtual_removal_and_recreation(vm_network):
         yaml.safe_dump({"version": 2, "interfaces": []})
     )
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     links = observed_links(state)
     assert "kv-test-vlan" not in links and "kv-test-br" not in links
     assert "kv-test-a" in links and links["kv-test-other"].vlan_id == 200
@@ -350,7 +366,7 @@ def test_virtual_removal_and_recreation(vm_network):
     vlan.update(name="kv-test-new", vlan={"parent": "test-nic-two", "tag": 101})
     devices["test-vlan"] = vlan
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     link = observed_links(state)["kv-test-new"]
     assert link.vlan_id == 101 and link.parent == "kv-test-c"
 
@@ -375,7 +391,7 @@ def test_bridge_stp_recovery(vm_network, monkeypatch):
     with pytest.raises(
         RuntimeError, match="injected bridge precommit failure"
     ) as error:
-        state.apply()
+        state.apply(confirmed=True)
     assert "required static runtime restoration verified" in " ".join(
         error.value.__notes__
     )
@@ -399,7 +415,7 @@ def test_vlan_rename_recovery_removes_the_new_link(vm_network, monkeypatch):
     with monkeypatch.context() as patch:
         fail_after_activation(patch, state, lambda links: "kv-test-renamed" in links)
         with pytest.raises(RuntimeError, match="injected failure") as error:
-            state.apply()
+            state.apply(confirmed=True)
     report = recovery_report(error)
     assert "removed links created by this transaction: kv-test-renamed" in report
     assert "required static runtime restoration verified" in report
@@ -412,11 +428,11 @@ def test_vlan_rename_recovery_removes_the_new_link(vm_network, monkeypatch):
     assert state.store.get_domain_state("network") == previous
 
     # Nothing survives to block the retry, nor the rollback after it.
-    state.apply()
+    state.apply(confirmed=True)
     links = observed_links(state)
     assert "kv-test-vlan" not in links
     assert links["kv-test-renamed"].master == "kv-test-br"
-    state.rollback(first)
+    state.rollback(first, confirmed=True)
     links = observed_links(state)
     assert "kv-test-renamed" not in links
     assert links["kv-test-vlan"].master == "kv-test-br"
@@ -439,7 +455,7 @@ def test_new_vlan_recovery_removes_the_created_link(vm_network, monkeypatch):
 
     fail_after_activation(monkeypatch, state, lambda links: "kv-test-new" in links)
     with pytest.raises(RuntimeError, match="injected failure") as error:
-        state.apply()
+        state.apply(confirmed=True)
     report = recovery_report(error)
     assert "removed links created by this transaction: kv-test-new" in report
     assert "required static runtime restoration verified" in report
@@ -486,7 +502,7 @@ def test_recovery_preserves_a_foreign_link_holding_the_candidate_name(
     with monkeypatch.context() as patch:
         fail_after_activation(patch, state, replace_candidate)
         with pytest.raises(RuntimeError, match="injected failure") as error:
-            state.apply()
+            state.apply(confirmed=True)
     report = recovery_report(error)
     assert "not proven to be created by this transaction" in report
     assert "links with candidate names remain after recovery: kv-test-renamed" in report
@@ -499,7 +515,7 @@ def test_recovery_preserves_a_foreign_link_holding_the_candidate_name(
 
     # Linux no longer matches the applied topology: nothing is planned on it.
     with pytest.raises(UnsupportedNetworkTransition, match="does not match Linux"):
-        state.apply()
+        state.apply(confirmed=True)
     assert [ifindex("kv-test-renamed")] == foreign
     assert state.store.get_domain_state("network") == previous
 
@@ -514,7 +530,7 @@ def test_bridge_rename_recovery(vm_network, monkeypatch):
 
     fail_after_activation(monkeypatch, state, lambda links: "kv-test-brnew" in links)
     with pytest.raises(RuntimeError, match="injected failure") as error:
-        state.apply()
+        state.apply(confirmed=True)
     report = recovery_report(error)
     assert "removed links created by this transaction: kv-test-brnew" in report
     assert "required static runtime restoration verified" in report
@@ -542,7 +558,7 @@ def test_bridge_removal_recovery(vm_network, monkeypatch):
 
     fail_after_activation(monkeypatch, state, lambda links: "kv-test-br" not in links)
     with pytest.raises(RuntimeError, match="injected failure") as error:
-        state.apply()
+        state.apply(confirmed=True)
     assert "required static runtime restoration verified" in recovery_report(error)
     links = observed_links(state)
     assert links["kv-test-br"].stp is False
@@ -558,7 +574,7 @@ def test_bridge_member_removal_recovery(vm_network, monkeypatch):
     members = devices["test-bridge"]["bridge"]["members"]
     members.append("test-nic-three")
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     indices = {
         name: ifindex(name) for name in ("kv-test-br", "kv-test-vlan", "kv-test-d")
@@ -572,7 +588,7 @@ def test_bridge_member_removal_recovery(vm_network, monkeypatch):
 
     monkeypatch.setattr(state.store, "_before_success_commit", fail_before_commit)
     with pytest.raises(RuntimeError, match="injected member-removal") as error:
-        state.apply()
+        state.apply(confirmed=True)
     assert "required static runtime restoration verified" in recovery_report(error)
     links = observed_links(state)
     assert links["kv-test-d"].master == "kv-test-br"
@@ -591,7 +607,7 @@ def test_member_moves_between_retained_bridges(vm_network):
         "bridge": {"members": ["test-nic-two", "test-nic-three"], "stp": False},
     }
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     two_bridges = state.store.get_domain_state("network").revision
     names = ("kv-test-br", "kv-test-br2", "kv-test-vlan", "kv-test-c", "kv-test-d")
     indices = {name: ifindex(name) for name in names}
@@ -600,14 +616,14 @@ def test_member_moves_between_retained_bridges(vm_network):
     devices["test-bridge-two"]["bridge"]["members"].remove("test-nic-three")
     devices["test-bridge"]["bridge"]["members"].append("test-nic-three")
     write_devices(state, devices)
-    state.apply()
+    state.apply(confirmed=True)
     links = observed_links(state)
     assert links["kv-test-d"].master == "kv-test-br"
     assert links["kv-test-c"].master == "kv-test-br2"
     assert links["kv-test-vlan"].master == "kv-test-br"
     assert {name: ifindex(name) for name in names} == indices
 
-    state.rollback(two_bridges)
+    state.rollback(two_bridges, confirmed=True)
     links = observed_links(state)
     assert links["kv-test-d"].master == "kv-test-br2"
     assert links["kv-test-c"].master == "kv-test-br2"
@@ -693,7 +709,7 @@ def test_combined_vlan_stp_and_membership_recovery(vm_network, monkeypatch):
     monkeypatch.setattr(network_core, "verify_runtime", verify_candidate)
     monkeypatch.setattr(state.store, "_before_success_commit", fail_before_commit)
     with pytest.raises(RuntimeError, match="injected combined") as error:
-        state.apply()
+        state.apply(confirmed=True)
     report = recovery_report(error)
     assert "removed links created by this transaction: kv-test-vlan" in report
     assert "required static runtime restoration verified" in report

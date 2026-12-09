@@ -95,6 +95,7 @@ load and validate desired resources
   → generate and validate native candidate
   → SQLite preflight and applied Git topology reconstruction
   → classify transition and check observed topology
+  → require explicit acknowledgement of disruptive changes
   → identify/snapshot desired Git revision
   → install native candidate and reload
   → bounded verification of static Linux state and networkd association
@@ -111,15 +112,24 @@ Git, SQLite and Linux are not one atomic transaction. The exact checks and
 remaining commit/crash windows are documented in
 [network application safety](network-application-safety.md).
 
+Core assesses connectivity risk from structural operations, differences between
+the candidate and the rendered applied revision, and managed artifact drift.
+The CLI displays the affected resources and passes `--confirm` to core as an
+explicit acknowledgement. The service checks it while holding the network lock,
+before history snapshots, native mutation, or outcome recording. A refused
+first apply leaves the state database uninitialized.
+
 History contains only the three permitted desired resource paths. Snapshots
 preserve optional routing absence and exact bytes, including line endings.
 Revision identifiers are validated before Git execution; Git uses explicit
 argument arrays. Matching content reuses the current revision. No normal
 operation rewrites history.
 
-Rollback reads and validates the requested desired snapshot, performs SQLite and
-structural-transition preflight before replacing live YAML, restores its resource
-set, records a new changed desired revision and regenerates/reapplies.
+Rollback reads and validates the requested desired snapshot and performs SQLite
+and structural-transition preflight. It checks acknowledgement against the
+applied baseline before replacing live YAML or preserving the outgoing state in
+history, then restores the requested resource set and uses the normal activation
+path to record the new applied revision.
 A pre-activation YAML write or history failure attempts to restore the prior
 desired resource set. It does not restore historical native files. Native failure
 leaves the attempted

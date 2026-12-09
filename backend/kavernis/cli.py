@@ -1,11 +1,13 @@
 """Command line interface for Kavernis desired-state operations."""
 
 import argparse
+import difflib
 import os
 import shlex
 import subprocess
 import sys
 from collections.abc import Sequence
+from itertools import islice
 from pathlib import Path
 
 from kavernis.backends.network_runtime import RuntimeVerificationError
@@ -20,7 +22,14 @@ from kavernis.core.network import (
     NetworkStatus,
     load_network,
 )
-from kavernis.core.network_transition import NetworkTransitionPlan
+from kavernis.core.network_risk import (
+    NetworkApplyRisk,
+    NetworkRiskAcknowledgementRequired,
+)
+from kavernis.core.network_transition import (
+    NetworkTransitionPlan,
+    TransitionOperationKind,
+)
 from kavernis.state.history import HistoryError
 from kavernis.state.lock import LockUnavailableError
 from kavernis.state.models import ApplyOutcomeKind
@@ -33,6 +42,7 @@ HISTORY_PATH = "/var/lib/kavernis/history"
 STATE_DATABASE_PATH = "/var/lib/kavernis/state.db"
 NETWORKD_PATH = "/etc/systemd/network"
 STATE_LOCK_PATH = "/run/kavernis/network.lock"
+CONFIRM_HELP = "acknowledge that network changes may interrupt remote access"
 
 
 def main(arguments: Sequence[str] | None = None) -> int:
@@ -45,8 +55,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         ("status", "show desired, applied, and artifact state"),
         ("history", "show desired-state revision history"),
     ):
-        command = action.add_parser(name, help=help_text)
+        command = action.add_parser(name, help=help_text, allow_abbrev=False)
         command.add_argument("resource", choices=("network",))
+        if name == "apply":
+            command.add_argument("--confirm", action="store_true", help=CONFIRM_HELP)
     edit_command = action.add_parser(
         "edit", help="safely edit one network desired-state resource"
     )
@@ -55,10 +67,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
     diff_command.add_argument("resource", choices=("network",))
     diff_command.add_argument("revision", nargs="?")
     rollback_command = action.add_parser(
-        "rollback", help="restore and apply a revision"
+        "rollback", help="restore and apply a revision", allow_abbrev=False
     )
     rollback_command.add_argument("resource", choices=("network",))
     rollback_command.add_argument("revision")
+    rollback_command.add_argument("--confirm", action="store_true", help=CONFIRM_HELP)
 
     parsed = parser.parse_args(arguments)
     try:
@@ -71,7 +84,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     f"{history_revision.message}"
                 )
         elif parsed.action == "rollback":
-            candidate = service.rollback(parsed.revision)
+            candidate = service.rollback(parsed.revision, confirmed=parsed.confirm)
             print(
                 "Rolled back and applied "
                 f"{len(candidate.files)} systemd-networkd file(s)."
@@ -86,7 +99,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
             print("Updated desired state." if changed else "No changes.")
         elif parsed.action == "apply":
-            candidate = service.apply()
+            candidate = service.apply(confirmed=parsed.confirm)
             print(f"Applied {len(candidate.files)} systemd-networkd file(s).")
             print(
                 "Configuration activation and static runtime verified; "
@@ -95,8 +108,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
         else:
             desired = load_network(service.paths)
             if parsed.action == "plan":
-                candidate, transition = service.preview(desired)
+                candidate, transition, risk = service.preview(desired)
                 _print_candidate(candidate, transition)
+                if risk.requires_confirmation:
+                    _print_risk_warning(risk, ["apply", "network"])
             else:
                 if parsed.action == "status":
                     _print_status(service.status(desired.files))
@@ -110,6 +125,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
                             "network has not yet been successfully applied"
                         )
                     print(service.diff(desired.files, revision), end="")
+    except NetworkRiskAcknowledgementRequired as error:
+        retry_arguments = [parsed.action, "network"]
+        if parsed.action == "rollback":
+            retry_arguments.append(parsed.revision)
+        _print_risk_warning(error.risk, retry_arguments, refused=True)
+        return 1
     except (
         ConfigurationError,
         HistoryError,
@@ -136,6 +157,46 @@ def main(arguments: Sequence[str] | None = None) -> int:
             print(note, file=sys.stderr)
         raise
     return 0
+
+
+def _print_risk_warning(
+    risk: NetworkApplyRisk, command: list[str], *, refused: bool = False
+) -> None:
+    print("Potentially disruptive network changes detected:", file=sys.stderr)
+    if refused:
+        for operation in risk.operations:
+            if operation.kind not in (
+                TransitionOperationKind.RELOAD,
+                TransitionOperationKind.VERIFY,
+            ):
+                print(
+                    f"  {operation.kind.value.upper()} {operation.device_id} "
+                    f"({operation.device_name}): {operation.detail}",
+                    file=sys.stderr,
+                )
+    for change in risk.artifacts:
+        if change.before is None:
+            print(f"  Add {change.filename}", file=sys.stderr)
+        elif change.after is None:
+            print(f"  Remove {change.filename}", file=sys.stderr)
+        else:
+            print(f"  Update {change.filename}", file=sys.stderr)
+            delta = difflib.unified_diff(
+                change.before.splitlines(), change.after.splitlines(), n=0, lineterm=""
+            )
+            for line in islice(delta, 2, None):
+                if not line.startswith("@@"):
+                    print(f"    {line}", file=sys.stderr)
+    for item in risk.drift:
+        print(f"  Artifact drift: {item.kind.value} {item.filename}", file=sys.stderr)
+    retry = shlex.join(["kavernis", *command, "--confirm"])
+    print(
+        "\nWARNING: These changes may interrupt connectivity and cause a loss of "
+        f"remote access.\n\nTo proceed, run:\n\n  {retry}",
+        file=sys.stderr,
+    )
+    if refused:
+        print("\nNo changes applied.", file=sys.stderr)
 
 
 def _print_candidate(

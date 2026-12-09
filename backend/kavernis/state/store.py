@@ -14,7 +14,9 @@ from kavernis.state.models import (
 class StateStore(Protocol):
     """Persistence used by core orchestration, independent of SQLite."""
 
-    def preflight(self, domain: str) -> None: ...
+    def preflight(self, domain: str, *, initialize: bool = True) -> bool:
+        """Check readiness and report whether a store exists."""
+        ...
 
     def get_domain_state(self, domain: str) -> AppliedDomainState | None: ...
 

@@ -182,8 +182,20 @@ kavernis edit devices
 kavernis edit interfaces
 kavernis edit routing
 kavernis plan network
-kavernis apply network
+sudo kavernis apply network --confirm
 ```
+
+Use `kavernis apply network` for changes that leave native configuration and
+topology intact, such as a logical interface display-name edit. The first apply,
+address and route changes, DHCP or SLAAC policy changes, VLAN and bridge changes,
+and repairs to changed managed artifact contents can interrupt connectivity.
+`plan network` warns when these changes require acknowledgement. Applying without
+`--confirm` in that case reports the affected resources on standard error and
+exits with status 1 before making changes.
+
+Scripts can pass `--confirm` after the operator has accepted the risk of losing
+remote access. The option works without a terminal, prompt or timeout. All
+validation, ownership and activation checks still run.
 
 `edit` selects `$VISUAL`, then `$EDITOR`, then `nano`. It edits a secure temporary
 copy, validates that resource, offers correction or abort, and replaces the live
@@ -235,7 +247,7 @@ kavernis status network
 kavernis history network
 kavernis diff network
 kavernis diff network <revision>
-kavernis rollback network <revision>
+sudo kavernis rollback network <revision> --confirm
 ```
 
 History captures the actual resource bytes and optional file presence. The public
@@ -245,11 +257,16 @@ SQLite stores operational metadata, never a second desired-state configuration.
 Drift covers missing, modified and unexpected owned artifacts, not live runtime
 address or route changes.
 
-Rollback restores a desired revision, records the new desired transition and
+Rollback uses the same acknowledgement rule as apply. Omit `--confirm` for a
+rollback that leaves native configuration and topology intact. An acknowledged
+rollback restores a desired revision, records the new desired transition and
 regenerates native configuration through the normal validation/apply pipeline.
 It preserves IDs and history. Native apply failure keeps the previous successful
 SQLite revision; the attempted rollback YAML remains current and auditable.
 State-store errors are reported and never treated as successful recording.
+Transactional recovery handles technical failures during activation. If an
+apply succeeds but cuts off remote access, there is no timed rollback. An
+administrator with console access can request a manual rollback.
 
 This is a breaking architecture change for development installations. There is
 no compatibility adapter, migration command, version detection or cross-version

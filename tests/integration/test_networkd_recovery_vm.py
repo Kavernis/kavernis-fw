@@ -238,7 +238,7 @@ def test_runtime_verification_failure_recovers_native_networkd_state(
 ) -> None:
     """A post-reload verification failure restores files, kernel state, and SQLite."""
     with recovery_topology(tmp_path, "a") as topology:
-        topology.state.apply()
+        topology.state.apply(confirmed=True)
         baseline = topology.baseline()
         assert baseline.desired_revision == baseline.applied_revision
         topology.write_address(topology.new_address)
@@ -259,7 +259,7 @@ def test_runtime_verification_failure_recovers_native_networkd_state(
         with pytest.raises(
             RuntimeError, match="injected candidate runtime verification"
         ):
-            topology.state.apply()
+            topology.state.apply(confirmed=True)
 
         assert candidate_verified
         assert len(observed_networkd_reloads) >= reloads_before + 2
@@ -283,7 +283,7 @@ def test_sqlite_precommit_failure_recovers_native_networkd_state(
 ) -> None:
     """A definite SQLite pre-commit failure rolls real native state back."""
     with recovery_topology(tmp_path, "b") as topology:
-        topology.state.apply()
+        topology.state.apply(confirmed=True)
         baseline = topology.baseline()
         topology.write_address(topology.new_address)
         candidate_activated = False
@@ -302,7 +302,7 @@ def test_sqlite_precommit_failure_recovers_native_networkd_state(
         with pytest.raises(
             StateStoreError, match="injected SQLite failure before commit"
         ):
-            topology.state.apply()
+            topology.state.apply(confirmed=True)
 
         assert candidate_activated
         assert len(observed_networkd_reloads) >= reloads_before + 2
@@ -323,7 +323,7 @@ def test_postcommit_interruption_retains_confirmed_native_networkd_state(
 ) -> None:
     """A post-commit interruption is observable but must not trigger recovery."""
     with recovery_topology(tmp_path, "c") as topology:
-        topology.state.apply()
+        topology.state.apply(confirmed=True)
         baseline = topology.baseline()
         topology.write_address(topology.new_address)
         reloads_before = len(observed_networkd_reloads)
@@ -343,7 +343,7 @@ def test_postcommit_interruption_retains_confirmed_native_networkd_state(
             topology.state.store, "_after_success_commit", interrupt_after_commit
         )
         with pytest.raises(KeyboardInterrupt, match="injected interruption"):
-            topology.state.apply()
+            topology.state.apply(confirmed=True)
 
         assert candidate_verified
         assert len(observed_networkd_reloads) == reloads_before + 1
