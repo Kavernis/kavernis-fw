@@ -99,7 +99,7 @@ print(next(iter(devices)) if len(devices) == 1 else "")
         || die "default route is not on the designated management interface"
     [[ $management_if != kv-test-* && $management_if != kv-rec-* ]] \
         || die "management interface overlaps test fixture namespace"
-    if ip -j link show | grep -Eq '"ifname":"kv-(test|rec)-'; then
+    if ip -j link show | grep -E '"ifname":"kv-(test|rec)-' >/dev/null; then
         die "fixture-named links already exist; refusing to adopt them"
     fi
     if compgen -G '/run/systemd/network/10-kavernis-*' >/dev/null; then

@@ -128,7 +128,7 @@ networkctl status "$management_interface" |
     || die "management interface is not controlled by Kavernis networkd configuration"
 systemctl is-active NetworkManager.service >/dev/null 2>&1 && die "NetworkManager is still active"
 systemctl is-active networking.service >/dev/null 2>&1 && die "ifupdown networking service is still active"
-if ip -j link show | grep -Eq '"ifname":"kv-(test|rec)-'; then
+if ip -j link show | grep -E '"ifname":"kv-(test|rec)-' >/dev/null; then
     die "golden image must not contain test VLAN/bridge fixture links"
 fi
 install -o root -g root -m 0644 /dev/null /etc/kavernis/disposable-networkd-test-image
