@@ -249,7 +249,7 @@ set -e
 
 mkdir -p "$run_dir/reports"
 set +e
-timeout "$ssh_timeout" "${SCP[@]}" "$guest:$remote_dir/reports/." "$run_dir/reports/" >>"$host_log" 2>&1
+timeout "$ssh_timeout" "${SCP[@]}" "$guest:$remote_dir/reports/*" "$run_dir/reports/" >>"$host_log" 2>&1
 collect_status=$?
 set -e
 if ((collect_status != 0)); then
