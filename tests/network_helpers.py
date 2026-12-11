@@ -41,7 +41,7 @@ def write_desired(directory: Path, address="192.168.10.1/24") -> None:
     )
     (directory / "interfaces.yaml").write_text(
         "version: 2\ninterfaces:\n  - id: lan\n    name: LAN\n    device: lan-nic\n"
-        f"    ipv4: {{mode: static, address: {address}}}\n"
+        f"    ipv4: {{mode: static, addresses: [{address}]}}\n"
     )
     (directory / "routing.yaml").write_text("version: 2\ngateways: []\nroutes: []\n")
 
@@ -92,14 +92,19 @@ class PhysicalRuntime:
         links = []
         for identifier, name in (("lan-nic", "eth1"), ("wan-nic", "enp1s0")):
             path = self.directory / f"10-kavernis-{identifier}.network"
-            addresses = (
-                frozenset(
-                    line.removeprefix("Address=")
-                    for line in path.read_text().splitlines()
-                    if line.startswith("Address=")
-                )
-                if path.exists()
-                else frozenset()
+            lines = path.read_text().splitlines() if path.exists() else []
+            addresses = frozenset(
+                line.removeprefix("Address=")
+                for line in lines
+                if line.startswith("Address=")
+            )
+            mtu = next(
+                (
+                    int(line.removeprefix("MTUBytes="))
+                    for line in lines
+                    if line.startswith("MTUBytes=")
+                ),
+                None,
             )
             links.append(
                 RuntimeLink(
@@ -108,6 +113,7 @@ class PhysicalRuntime:
                     configured_static_addresses=addresses,
                     network_file=str(path),
                     setup_state="configured",
+                    mtu=mtu,
                 )
             )
         return NetworkRuntimeSnapshot(tuple(links))

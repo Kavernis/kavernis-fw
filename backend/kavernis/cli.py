@@ -84,7 +84,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     f"{history_revision.message}"
                 )
         elif parsed.action == "rollback":
-            candidate = service.rollback(parsed.revision, confirmed=parsed.confirm)
+            candidate = service.rollback(
+                parsed.revision,
+                confirmed=parsed.confirm,
+                report_risk=_print_mtu_release_warnings,
+            )
             print(
                 "Rolled back and applied "
                 f"{len(candidate.files)} systemd-networkd file(s)."
@@ -99,7 +103,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
             )
             print("Updated desired state." if changed else "No changes.")
         elif parsed.action == "apply":
-            candidate = service.apply(confirmed=parsed.confirm)
+            candidate = service.apply(
+                confirmed=parsed.confirm, report_risk=_print_mtu_release_warnings
+            )
             print(f"Applied {len(candidate.files)} systemd-networkd file(s).")
             print(
                 "Configuration activation and static runtime verified; "
@@ -174,6 +180,14 @@ def _print_risk_warning(
                     f"({operation.device_name}): {operation.detail}",
                     file=sys.stderr,
                 )
+    for mtu_change in risk.mtu_changes:
+        before = mtu_change.before if mtu_change.before is not None else "unspecified"
+        after = mtu_change.after if mtu_change.after is not None else "unspecified"
+        print(
+            f"  Device {mtu_change.device_id} ({mtu_change.device_name}) MTU "
+            f"{before} -> {after}",
+            file=sys.stderr,
+        )
     for change in risk.artifacts:
         if change.before is None:
             print(f"  Add {change.filename}", file=sys.stderr)
@@ -189,6 +203,7 @@ def _print_risk_warning(
                     print(f"    {line}", file=sys.stderr)
     for item in risk.drift:
         print(f"  Artifact drift: {item.kind.value} {item.filename}", file=sys.stderr)
+    _print_mtu_release_warnings(risk)
     retry = shlex.join(["kavernis", *command, "--confirm"])
     print(
         "\nWARNING: These changes may interrupt connectivity and cause a loss of "
@@ -197,6 +212,18 @@ def _print_risk_warning(
     )
     if refused:
         print("\nNo changes applied.", file=sys.stderr)
+
+
+def _print_mtu_release_warnings(risk: NetworkApplyRisk) -> None:
+    for change in risk.mtu_changes:
+        if change.after is None:
+            print(
+                f"WARNING: Removing the explicit MTU on {change.device_name} may "
+                "leave its current MTU active until reinitialization or reboot. "
+                "Afterwards the kernel, driver, VLAN parent or bridge membership "
+                "may determine a different MTU.",
+                file=sys.stderr,
+            )
 
 
 def _print_candidate(

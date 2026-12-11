@@ -38,7 +38,8 @@ systemd-detect-virt --vm >/dev/null || die "refusing to modify a non-VM host"
 
 backup_root=/var/lib/kavernis/golden-image-network-backup
 backup_dir="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)"
-install -d -m 0700 "$backup_dir/interfaces.d" /etc/kavernis /etc/systemd/network
+install -d -m 0700 "$backup_dir/interfaces.d" /etc/kavernis
+install -d -m 0755 /etc/systemd/network
 if [[ -e /etc/network/interfaces ]]; then
     cp -a /etc/network/interfaces "$backup_dir/interfaces"
 fi
@@ -85,7 +86,7 @@ EOF
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    systemd-networkd systemd-resolved iproute2 git python3 python3-pytest \
+    systemd systemd-resolved iproute2 git python3 python3-pytest \
     python3-jinja2 python3-pydantic python3-yaml
 
 cat > /etc/systemd/network/10-kavernis-management.network <<EOF
@@ -122,11 +123,12 @@ systemctl is-active --quiet systemd-networkd.service || die "systemd-networkd is
 networkctl list
 ip -j addr
 ip -j route
-networkctl status "$management_interface" | grep -q '/etc/systemd/network/10-kavernis-management.network' \
+networkctl status "$management_interface" |
+    grep -F '/etc/systemd/network/10-kavernis-management.network' >/dev/null \
     || die "management interface is not controlled by Kavernis networkd configuration"
 systemctl is-active NetworkManager.service >/dev/null 2>&1 && die "NetworkManager is still active"
 systemctl is-active networking.service >/dev/null 2>&1 && die "ifupdown networking service is still active"
-if ip -j link show | grep -Eq '"ifname":"kv-(test|rec)-'; then
+if ip -j link show | grep -E '"ifname":"kv-(test|rec)-' >/dev/null; then
     die "golden image must not contain test VLAN/bridge fixture links"
 fi
 install -o root -g root -m 0644 /dev/null /etc/kavernis/disposable-networkd-test-image
@@ -154,6 +156,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/kavernis-verify-networkd-golden-image
+
+[Install]
+WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable kavernis-golden-network-verify.service

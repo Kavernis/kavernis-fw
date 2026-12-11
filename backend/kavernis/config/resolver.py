@@ -34,7 +34,7 @@ def resolve_addressing(ipv4: IPv4Config, ipv6: IPv6Config) -> InterfaceAddressin
     return InterfaceAddressing(
         IPv4Settings(
             IPv4AddressMode(ipv4.mode.value),
-            ipv4.address,
+            ipv4.addresses,
             DHCPv4Settings(
                 ipv4.dhcp.use_hostname,
                 ipv4.dhcp.send_hostname,
@@ -46,7 +46,7 @@ def resolve_addressing(ipv4: IPv4Config, ipv6: IPv6Config) -> InterfaceAddressin
             if ipv4.mode.value == "dhcp"
             else None,
         ),
-        IPv6Settings(IPv6AddressMode(ipv6.mode.value), ipv6.address),
+        IPv6Settings(IPv6AddressMode(ipv6.mode.value), ipv6.addresses),
     )
 
 
@@ -72,7 +72,7 @@ def resolve_network(
             settings = BridgeSettings(
                 tuple(sorted(device.bridge.members)), device.bridge.stp
             )
-        resolved.append(NetworkDevice(device.id, device.name, settings))
+        resolved.append(NetworkDevice(device.id, device.name, settings, device.mtu))
     return NetworkModel(
         tuple(resolved),
         tuple(

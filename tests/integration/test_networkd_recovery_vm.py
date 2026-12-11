@@ -84,7 +84,7 @@ class RecoveryTopology:
 
     def write_address(self, address: str) -> None:
         interfaces = yaml.safe_load(self.state.paths.interfaces_path.read_text())
-        interfaces["interfaces"][0]["ipv4"]["address"] = address
+        interfaces["interfaces"][0]["ipv4"]["addresses"] = [address]
         self.state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
 
     def baseline(self) -> Baseline:
@@ -177,7 +177,7 @@ def recovery_topology(tmp_path: Path, suffix: str) -> Iterator[RecoveryTopology]
                         "id": f"recovery-lan-{suffix}",
                         "name": f"Recovery LAN {suffix}",
                         "device": device_id,
-                        "ipv4": {"mode": "static", "address": old_address},
+                        "ipv4": {"mode": "static", "addresses": [old_address]},
                     }
                 ],
             }

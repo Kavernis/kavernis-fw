@@ -67,13 +67,16 @@ and [iproute2 link output](https://github.com/iproute2/iproute2/blob/main/lib/ut
 | Bridges | Present, bridge kind, STP setting; each expected member attached; no other link attached as a port |
 | Managed device association | Exact generated `.network` path selected by networkd; no unverified network-file drop-ins |
 | Setup state | `configured` for static-only devices; `configured` or `configuring` for devices delegating dynamic addressing |
-| Static addresses | Expected IPv4/IPv6 address and prefix present; tentative or DAD-failed addresses do not count |
+| Static addresses | Every expected IPv4/IPv6 address and prefix has static networkd provenance and passed readiness checks |
+| Explicit MTU | Each declared numeric target matches Linux's link MTU |
 | Static routes | Canonical destination, gateway or direct route, output device and onlink flag; main table, static protocol, unicast |
 | Retired static configuration | Addresses and complete route identities in the previous model but absent from the candidate must disappear |
 | Retired managed virtual devices | A previous VLAN or bridge absent from target intent must no longer exist |
 
 Additional kernel, link-local, dynamic and unrelated routes/addresses are allowed.
-Route destination alone is never used as ownership. Route protocol alone also
+Generated files use `KeepConfiguration=yes` to preserve foreign addresses and
+routes during in-place reconfiguration. Recreating a virtual device discards
+the runtime configuration attached to the old kernel link. Route destination alone is never used as ownership. Route protocol alone also
 cannot prove exclusive ownership; if an independently configured route exactly
 matches a retired managed route, apply conservatively fails instead of deleting
 it. The same ambiguity exists for an identical static address independently
@@ -118,7 +121,7 @@ standard error. `apply network` and `rollback network <revision>` require
 `--confirm` if there are planned live device operations, changes to generated
 networkd files compared with the last successful revision, or managed artifact
 drift to repair. This covers initial activation, static addresses and routes,
-DHCP and SLAAC, and VLAN and bridge operations. Changes to unfamiliar native
+DHCP and SLAAC, VLAN and bridge operations, and additions, changes or removals of MTU targets. Changes to unfamiliar native
 settings also require acknowledgement. No-op plans and changes such as logical
 interface display names or YAML comments can proceed without the option when
 managed artifacts are in sync.
@@ -152,8 +155,39 @@ rejected. A bridge membership-only change uses scoped member detach/attach and
 does not recreate the bridge. The planner destroys dependants before dependencies
 only when a bridge netdev itself must be recreated. Static address/route changes
 and DHCPv4/DHCPv6/SLAAC intent retain their normal reload path. All supported
-transitions still have to pass exact runtime topology and required-static-L3
+transitions still have to pass runtime topology, static L3 and explicit MTU
 verification before success is recorded.
+
+### Live MTU changes
+
+Networkd reads `[Link] MTUBytes=` from each managed `.network` file on reload.
+The same in-place operation applies to physical links, VLANs and bridges.
+Topology changes still use the existing lifecycle plan. On an MTU or structural
+transition, Kavernis can reconfigure a verified virtual link once within the
+verification budget after its dependencies settle. This handles cases like a
+bridge that still follows a member's MTU because the bridge's explicit target
+previously equaled the automatically selected value. The runtime inspector
+reads the link's MTU from iproute2 and reports both the expected and observed
+values if convergence fails. A driver's reported range is checked during
+physical-device planning. Kernel constraints can take effect only at
+activation, for example when a VLAN's `mtu` exceeds its parent's actual MTU.
+An explicit bridge MTU may differ from its member MTUs. Successful
+application verifies the link value, and forwarded frames still have to fit
+the outgoing member and the rest of the path.
+[systemd.network 257](https://www.freedesktop.org/software/systemd/man/257/systemd.network.html) · [Linux bridge MTU handling](https://github.com/torvalds/linux/blob/v6.12/net/bridge/br_device.c)
+
+Removing `mtu` drops the native directive and releases the numeric target.
+Kavernis reloads the files and verifies the remaining requirements. The live
+link may retain its previous MTU. Reinitialization or reboot can result in a
+different MTU chosen by the kernel, driver, VLAN parent or bridge membership.
+Plan, apply and rollback warn about this when they release a target, and
+apply or rollback requires `--confirm`. Kavernis leaves the link in place
+when removing only its MTU declaration.
+
+Recovery reloads and verifies MTU targets that were explicit in the prior
+applied revision. A failed operation that applied an MTU to a previously
+unspecified device can leave the attempted value active, even after the
+previous files and all their explicit requirements are restored.
 
 ### Bridge carrier and STP on Debian 13
 

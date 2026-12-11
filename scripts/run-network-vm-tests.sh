@@ -125,7 +125,7 @@ PY
 
 owns_domain() {
     [[ $domain_created == true ]] || return 1
-    "${VIRSH[@]}" dumpxml "$domain" 2>/dev/null | grep -Fq "file='$overlay'"
+    "${VIRSH[@]}" dumpxml "$domain" 2>/dev/null | grep -F "file='$overlay'" >/dev/null
 }
 
 cleanup() {
@@ -143,11 +143,11 @@ cleanup() {
     if owns_domain; then
         "${VIRSH[@]}" shutdown "$domain" >>"$host_log" 2>&1 || true
         local deadline=$((SECONDS + 60))
-        while "${VIRSH[@]}" domstate "$domain" 2>/dev/null | grep -Eq 'running|paused|in shutdown'; do
+        while "${VIRSH[@]}" domstate "$domain" 2>/dev/null | grep -E 'running|paused|in shutdown' >/dev/null; do
             ((SECONDS < deadline)) || break
             sleep 2
         done
-        if "${VIRSH[@]}" domstate "$domain" 2>/dev/null | grep -Eq 'running|paused|in shutdown'; then
+        if "${VIRSH[@]}" domstate "$domain" 2>/dev/null | grep -E 'running|paused|in shutdown' >/dev/null; then
             "${VIRSH[@]}" destroy "$domain" >>"$host_log" 2>&1 || cleanup_error=1
         fi
         owns_domain && "${VIRSH[@]}" undefine "$domain" --nvram >>"$host_log" 2>&1 || cleanup_error=1
@@ -177,7 +177,7 @@ info = json.load(sys.stdin)
 assert info.get("format") == "qcow2", "base image must be qcow2"
 ' || die "base image is not a readable qcow2 image"
 "${VIRSH[@]}" net-info "$libvirt_network" >/dev/null || die "libvirt network does not exist: $libvirt_network"
-"${VIRSH[@]}" net-info "$libvirt_network" | grep -q 'Active:.*yes' \
+"${VIRSH[@]}" net-info "$libvirt_network" | grep -E '^Active:[[:space:]]+yes$' >/dev/null \
     || die "libvirt network is not active: $libvirt_network"
 if "${VIRSH[@]}" dominfo "$domain" >/dev/null 2>&1; then
     die "refusing pre-existing domain collision: $domain"
@@ -249,7 +249,7 @@ set -e
 
 mkdir -p "$run_dir/reports"
 set +e
-timeout "$ssh_timeout" "${SCP[@]}" "$guest:$remote_dir/reports/." "$run_dir/reports/" >>"$host_log" 2>&1
+timeout "$ssh_timeout" "${SCP[@]}" "$guest:$remote_dir/reports/*" "$run_dir/reports/" >>"$host_log" 2>&1
 collect_status=$?
 set -e
 if ((collect_status != 0)); then

@@ -3,7 +3,11 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from kavernis.core.network_transition import NetworkTransitionPlan, TransitionOperation
+from kavernis.core.network_transition import (
+    MtuChange,
+    NetworkTransitionPlan,
+    TransitionOperation,
+)
 from kavernis.state.models import ArtifactDrift
 
 
@@ -19,10 +23,11 @@ class NetworkApplyRisk:
     artifacts: tuple[NetworkArtifactChange, ...]
     operations: tuple[TransitionOperation, ...]
     drift: tuple[ArtifactDrift, ...]
+    mtu_changes: tuple[MtuChange, ...] = ()
 
     @property
     def requires_confirmation(self) -> bool:
-        return bool(self.artifacts or self.operations or self.drift)
+        return bool(self.artifacts or self.operations or self.drift or self.mtu_changes)
 
 
 class NetworkRiskAcknowledgementRequired(RuntimeError):
@@ -49,4 +54,6 @@ def assess_apply_risk(
         for filename in sorted(applied.keys() | candidate.keys())
         if applied.get(filename) != candidate.get(filename)
     )
-    return NetworkApplyRisk(changes, transition.operations, drift)
+    return NetworkApplyRisk(
+        changes, transition.operations, drift, transition.mtu_changes
+    )

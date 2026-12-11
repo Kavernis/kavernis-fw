@@ -8,12 +8,18 @@ contains `network/devices.yaml`, `network/interfaces.yaml`, and optional
 
 `config/network.py` defines frozen Pydantic resource schemas and parses YAML.
 `config/addressing.py` retains independent family validation and DHCPv4 defaults.
+Static families require ordered, nonempty lists of CIDRs with unique host
+addresses. Static lists are forbidden for dynamic and disabled modes. Both
+families resolve to immutable tuples. The scalar interface field `address`
+fails validation in version 2. Gateway declarations retain their `address` field.
 Routing value schemas validate static gateway and route fields. `config/resolver.py`
 creates domain values without Git, SQLite or backend knowledge.
 
 `models/device.py` defines `NetworkDevice`, `DeviceKind`, and distinct immutable
 physical, VLAN and bridge settings. The settings determine the kind, so there
-cannot be conflicting kind/settings values. Bridge member collections are tuples.
+cannot be conflicting kind/settings values. The optional MTU belongs to the
+device and leaves its kind, identity and dependency edges intact. Bridge member
+collections are tuples.
 `models/interface.py` defines `NetworkInterface`, `InterfaceAddressing`, and typed
 IPv4/IPv6 settings. `models/routing.py` defines `Gateway`, `Route` and
 `RoutingModel`. `models/network.py` aggregates tuples of these frozen values.
@@ -40,10 +46,22 @@ bridges nor VLANs on a bridge are supported. Any L3 assignment on a bridge membe
 is rejected, including an assignment with disabled families.
 
 Gateways reference logical interfaces, not devices. Addressed gateways require
-a matching enabled family and static subnet reachability, or an explicit onlink
-assertion. Direct gateways have no address. Routes reference gateway IDs, have
+a matching enabled family and reachability through any suitable static subnet
+in that family, or an explicit `onlink` assertion. An address of the interface
+itself remains invalid as a next hop. IPv4 network and broadcast addresses
+require another overlapping subnet in which the next hop is usable. Direct gateways have no address. Routes reference gateway IDs, have
 canonical network destinations and must match the gateway/interface family.
 No gateway, static route or default route is mandatory.
+
+Device MTUs are strict integers with a minimum of 68 bytes and Linux's signed
+integer ceiling of 2,147,483,647 bytes. Linux bridges cap the MTU at 65,535.
+A VLAN's explicit MTU must fit an explicitly configured parent MTU. Enabled
+IPv6 requires 1280 bytes or more when the device has an explicit target or
+the VLAN's explicit parent target constrains it. Live planning checks the
+driver-reported limits of adopted physical devices when supplied. The kernel
+can reject additional device-dependent constraints at activation. An explicit
+bridge MTU can exceed a port's MTU. A port's own limit still applies to
+forwarded traffic.
 
 ## Native generation and ownership
 
@@ -57,7 +75,21 @@ Unassigned devices use `DHCP=no`, `IPv6AcceptRA=no`, and
 `LinkLocalAddressing=no`. Disabled IPv6 also suppresses link-local addressing;
 enabled IPv6 permits IPv6 link-local addressing. DHCPv4 policy always renders
 all five explicit boolean defaults; the metric is rendered only if configured.
-Basic DHCPv6 and SLAAC preserve their existing behavior.
+Basic DHCPv6 and SLAAC preserve their existing behavior. Each static CIDR
+renders as an `Address=` directive in input order within its family.
+`KeepConfiguration=yes` preserves foreign addresses and routes through a
+reload while networkd reconciles its own changed static configuration.
+Ownership of an identical value configured by two agents is ambiguous.
+[systemd 257 networkd address reconciliation](https://github.com/systemd/systemd/blob/v257/src/network/networkd-address.c)
+
+All three device types render an explicit `mtu` as `MTUBytes=` in the
+`.network` file's `[Link]` section. Networkd can set it on each live link,
+including virtual links created from their corresponding `.netdev` files.
+Without a target the template omits the directive. MTU-only changes use
+reload and the existing runtime inspector. During a device transition
+Kavernis can retry an explicit virtual MTU through a scoped
+`networkctl reconfigure` after its dependencies converge.
+[systemd.network 257](https://www.freedesktop.org/software/systemd/man/257/systemd.network.html) · [systemd.netdev 257](https://www.freedesktop.org/software/systemd/man/257/systemd.netdev.html)
 
 Device files, child attachments and routes have stable ordering. Display names,
 source document order and timestamps do not affect artifacts. Validation checks
@@ -98,7 +130,7 @@ load and validate desired resources
   → require explicit acknowledgement of disruptive changes
   → identify/snapshot desired Git revision
   → install native candidate and reload
-  → bounded verification of static Linux state and networkd association
+  → bounded verification of static Linux state, explicit MTU and networkd association
   → record successful revision and artifact hashes in SQLite
 ```
 
@@ -116,7 +148,9 @@ Core assesses connectivity risk from structural operations, differences between
 the candidate and the rendered applied revision, and managed artifact drift.
 The CLI displays the affected resources and passes `--confirm` to core as an
 explicit acknowledgement. The service checks it while holding the network lock,
-before history snapshots, native mutation, or outcome recording. A refused
+before history snapshots, native mutation, or outcome recording. MTU changes
+show the old and new targets. Removing a target warns that the live MTU can
+persist until reinitialization or reboot and can differ afterwards. A refused
 first apply leaves the state database uninitialized.
 
 History contains only the three permitted desired resource paths. Snapshots

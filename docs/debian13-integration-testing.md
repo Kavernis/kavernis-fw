@@ -25,7 +25,11 @@ and interruption after an acknowledged SQLite commit. Recovery cases also cover
 a failed VLAN rename, a failed new VLAN, a failed bridge rename, bridge
 removal and member removal, a combined VLAN/STP/membership change, a port moving
 between two retained bridges, and a foreign link that takes a candidate's name
-before recovery and must be preserved. Assertions inspect `ip` JSON, `ip -d`,
+before recovery and must be preserved. Address and MTU cases exercise
+dual-stack changes, secondary addresses, address prefix changes, gateway
+routes, unmanaged-address preservation, in-place MTU changes and removal,
+combined MTU and topology changes, and recovery after a rejected VLAN MTU.
+Assertions inspect `ip` JSON, `ip -d`,
 `networkctl`, and the Kavernis runtime inspector, rather than treating
 generated files as proof of activation.
 
@@ -36,7 +40,7 @@ Results are observations of specific campaigns, not guarantees.
 | Suite state | Platform | Result |
 | --- | --- | --- |
 | Before the link-identity and transaction-ownership hardening | Debian 13 (Trixie), systemd-networkd 257, disposable VM | 13 of 13 passed: 7 normal lifecycle, 3 structural recovery, 3 transactional recovery |
-| With that hardening and its eight additional `test_networkd_vm.py` cases | not yet run | none; unit-tested only |
+| `b6fac1d`, including link-identity hardening, multiple addresses and configurable MTU | Debian 13, systemd-networkd 257.13, Linux 6.12.121, disposable libvirt VM | 27 passed, 0 skipped |
 
 Record a new row only from a campaign's own report directory, with the tested
 revision from `reports/metadata.json`. The cases and what each one exercises
@@ -65,8 +69,11 @@ format but cannot establish that a user chose an appropriate base image.
 ## Prepare the Debian 13 golden image
 
 Create a disposable Debian 13 cloud/golden-image build VM on an isolated libvirt
-network. Boot it once with a temporary management path. Inside **that build VM
-only**, identify its management device and run:
+network. Boot it once with a temporary management path. If your cloud image
+uses Netplan, archive its cloud-init Netplan definition and regenerate Netplan
+output inside the build VM so that a generated file cannot take precedence
+over the management policy. Inside **that build VM only**, identify its
+management device and run:
 
 ```bash
 sudo ./scripts/prepare-debian13-network-test-image.sh \

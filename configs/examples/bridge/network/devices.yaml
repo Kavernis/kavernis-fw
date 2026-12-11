@@ -10,6 +10,7 @@ devices:
   - id: lan-bridge
     type: bridge
     name: br0
+    mtu: 1500
     bridge:
       members: [port-one, port-two]
       stp: true

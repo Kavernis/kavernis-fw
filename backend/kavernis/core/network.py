@@ -409,6 +409,12 @@ class NetworkStateService:
             )
         )
 
+        reconfigure = (
+            self.backend.reconfigure_link
+            if transition_plan.mtu_changes or transition_plan.has_structural_operations
+            else None
+        )
+
         def verify() -> None:
             verify_runtime(
                 model,
@@ -416,6 +422,7 @@ class NetworkStateService:
                 self.paths.networkd_path,
                 previous,
                 timeout=self.verification_timeout,
+                reconfigure=reconfigure,
             )
 
         def verify_recovery() -> None:
@@ -430,6 +437,7 @@ class NetworkStateService:
                 self.paths.networkd_path,
                 model,
                 timeout=self.verification_timeout,
+                reconfigure=reconfigure,
             )
 
         def record() -> None:
@@ -453,7 +461,12 @@ class NetworkStateService:
             transition_plan=transition_plan,
         )
 
-    def apply(self, *, confirmed: bool = False) -> NetworkdConfiguration:
+    def apply(
+        self,
+        *,
+        confirmed: bool = False,
+        report_risk: Callable[[NetworkApplyRisk], None] | None = None,
+    ) -> NetworkdConfiguration:
         with (
             self.network_write_transaction(),
             self._operation(ApplyOperationKind.APPLY) as progress,
@@ -467,6 +480,8 @@ class NetworkStateService:
             )
             if risk.requires_confirmation and not confirmed:
                 raise NetworkRiskAcknowledgementRequired(risk)
+            if report_risk is not None:
+                report_risk(risk)
             revision = self.history.snapshot(
                 desired.files, "apply network desired state"
             )
@@ -545,7 +560,11 @@ class NetworkStateService:
         )
 
     def rollback(
-        self, revision: str, *, confirmed: bool = False
+        self,
+        revision: str,
+        *,
+        confirmed: bool = False,
+        report_risk: Callable[[NetworkApplyRisk], None] | None = None,
     ) -> NetworkdConfiguration:
         with (
             self.network_write_transaction(),
@@ -575,6 +594,8 @@ class NetworkStateService:
             plan_network(outgoing)
             if risk.requires_confirmation and not confirmed:
                 raise NetworkRiskAcknowledgementRequired(risk)
+            if report_risk is not None:
+                report_risk(risk)
             if self.history.revision_for_contents(previous) is None:
                 self.history.snapshot(
                     previous, "preserve network desired state before rollback"

@@ -84,7 +84,9 @@ def test_apply_network_uses_one_network_transaction(
     )
     applied: list[bool] = []
 
-    def apply(_: NetworkStateService, *, confirmed: bool) -> NetworkdConfiguration:
+    def apply(
+        _: NetworkStateService, *, confirmed: bool, report_risk
+    ) -> NetworkdConfiguration:
         applied.append(confirmed)
         return candidate
 

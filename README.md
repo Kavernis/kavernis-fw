@@ -16,7 +16,7 @@ The network model separates four responsibilities:
 
 | Model | Responsibility |
 | --- | --- |
-| `NetworkDevice` | Stable device ID, kernel name, physical/VLAN/bridge topology |
+| `NetworkDevice` | Stable device ID, kernel name, optional MTU, physical/VLAN/bridge topology |
 | `NetworkInterface` | Logical L3 ID and display name, referencing one device ID |
 | `InterfaceAddressing` | Independent IPv4 and IPv6 client/address settings |
 | `RoutingModel` | Static gateways referencing L3 IDs; routes referencing gateways |
@@ -67,9 +67,11 @@ devices:
   - id: lan-nic
     type: physical
     name: enp2s0
+    mtu: 9000
   - id: users-vlan
     type: vlan
     name: vlan10
+    mtu: 1500
     vlan:
       parent: lan-nic
       tag: 10
@@ -97,13 +99,21 @@ interfaces:
     device: users-vlan
     ipv4:
       mode: static
-      address: 192.168.10.1/24
+      addresses:
+        - 192.168.10.1/24
+        - 10.10.0.1/16
+    ipv6:
+      mode: static
+      addresses:
+        - 2001:db8:10::1/64
+        - 2001:db8:10::2/64
   - id: iot
     name: IOT
     device: iot-vlan
     ipv4:
       mode: static
-      address: 192.168.30.1/24
+      addresses:
+        - 192.168.30.1/24
 ```
 
 Physical devices are adopted by kernel name. VLAN parents must be physical
@@ -113,9 +123,30 @@ bridges, and bridge membership of physical VLAN parents are unsupported.
 
 IPv4 modes are `static`, `dhcp`, and `disabled`. IPv6 modes are `static`, `dhcp6`,
 `slaac`, and `disabled`. Omitted family blocks mean disabled. Static mode requires
-one address with prefix; other modes reject a non-null address. Devices without
-an L3 interface explicitly disable DHCP, router advertisements and link-local
-addressing. Enabled IPv6 retains IPv6 link-local addressing.
+a nonempty `addresses` list of unique CIDRs of the matching family. The list
+order is preserved within each family. Dynamic and disabled modes reject the
+field. Devices without an L3 interface disable DHCP, router advertisements
+and link-local addressing. Enabled IPv6 retains IPv6 link-local addressing.
+
+**Breaking configuration change.** Static interface blocks that use
+`address: 192.168.10.1/24` fail validation. Replace the field with
+`addresses: [192.168.10.1/24]`, even for one address. Keep `version: 2` and
+the `address` field on gateway declarations. Existing installations with
+applied state from the old renderer require a controlled baseline reset
+before applying again. See the [development upgrade procedure](docs/development-cleanup.md).
+
+Optional device-level `mtu` is an integer in bytes for physical devices, VLANs
+and bridges. Express jumbo MTUs as integers such as `9000`. The kernel and NIC
+may enforce narrower limits. A declared VLAN MTU must fit its declared parent
+MTU, and enabled IPv6 requires at least 1280 bytes. A bridge can have an
+explicit MTU independently of its members, whose limits still constrain
+traffic. The [bridge example](configs/examples/bridge/network) sets a bridge MTU.
+
+Adding, changing or removing an explicit MTU requires `--confirm`. Explicit
+targets are checked against Linux after reload. Removing `mtu` releases that
+target. The current value may persist until reinitialization or reboot, after
+which kernel, driver, VLAN parent or bridge membership can determine a
+different MTU. Plan and apply warn about this transition.
 
 DHCPv4 policy is optional and renders explicit values:
 
@@ -146,7 +177,7 @@ routes:
     gateway: main-router
 ```
 
-An addressed gateway must belong to a static subnet on its logical interface,
+An addressed gateway must be reachable through at least one static subnet on its interface,
 unless `onlink: true` explicitly asserts reachability. Family validation still
 applies. Omit the gateway address for direct-interface routes; `onlink` then must
 be false. Static default routes use `0.0.0.0/0` or `::/0`. `use_routes: false`
@@ -187,7 +218,7 @@ sudo kavernis apply network --confirm
 
 Use `kavernis apply network` for changes that leave native configuration and
 topology intact, such as a logical interface display-name edit. The first apply,
-address and route changes, DHCP or SLAAC policy changes, VLAN and bridge changes,
+address, route and MTU changes, DHCP or SLAAC policy changes, VLAN and bridge changes,
 and repairs to changed managed artifact contents can interrupt connectivity.
 `plan network` warns when these changes require acknowledgement. Applying without
 `--confirm` in that case reports the affected resources on standard error and
@@ -219,7 +250,7 @@ Artifact names are `10-kavernis-<device-id>.network` and, for VLANs and bridges,
 `10-kavernis-<device-id>.netdev`. Unrelated networkd files are left untouched.
 Apply checks SQLite readiness and the last applied Git topology before native
 mutation, then verifies required static Linux state after native convergence
-before recording success. DHCP/SLAAC acquisition and external connectivity are
+and any explicit MTUs before recording success. DHCP/SLAAC acquisition and external connectivity are
 separate from this activation guarantee. Physical device removal/recreation and
 ambiguous ownership are rejected before mutation, including during rollback.
 Every detach and delete first re-reads the link and requires the identity the
@@ -270,7 +301,7 @@ administrator with console access can request a manual rollback.
 
 This is a breaking architecture change for development installations. There is
 no compatibility adapter, migration command, version detection or cross-version
-rollback. Follow the [one-time development cleanup procedure](docs/development-cleanup.md)
+rollback. Follow the [development upgrade procedure](docs/development-cleanup.md)
 before using an existing installation with this layout.
 
 ## Development and scope
@@ -295,7 +326,7 @@ safety gates and report handling, see [Debian 13 integration testing](docs/debia
 The implementation covers physical/VLAN/bridge devices, logical L3 interfaces,
 existing IP client/addressing modes, static routing, editing, history, state and
 rollback. DHCP/RA/DNS servers, Prefix Delegation, firewall/NAT, VPN, bonding,
-advanced routing, multiple static addresses and high availability are future
+advanced routing and high availability are future
 work. No service placeholders are part of this model.
 
 Development rules are in [AGENTS.md](AGENTS.md) and [CLAUDE.md](CLAUDE.md).

@@ -10,12 +10,12 @@ def configuration(gateways=None, routes=None):
     return desired(
         [physical(), physical("servers-nic", "eth1")],
         [
-            interface("wan", ipv4={"mode": "static", "address": "192.168.0.1/24"}),
+            interface("wan", ipv4={"mode": "static", "addresses": ["192.168.0.1/24"]}),
             interface(
                 "servers",
                 "servers-nic",
-                ipv4={"mode": "static", "address": "192.168.40.254/24"},
-                ipv6={"mode": "static", "address": "2001:db8:40::1/64"},
+                ipv4={"mode": "static", "addresses": ["192.168.40.254/24"]},
+                ipv6={"mode": "static", "addresses": ["2001:db8:40::1/64"]},
             ),
         ],
         gateways
@@ -158,19 +158,17 @@ def test_dhcp_gateway_requires_explicit_onlink_without_static_subnet():
 def test_ipv4_rfc3021_peer_gateway_is_valid(address, gateway):
     config = desired(
         [physical()],
-        [interface(ipv4={"mode": "static", "address": address})],
+        [interface(ipv4={"mode": "static", "addresses": [address]})],
         [{"id": "router", "interface": "lan", "address": gateway}],
         [],
     )
-    assert "Address=" + address in plan_network(config).files[
-        "10-kavernis-nic.network"
-    ]
+    assert "Address=" + address in plan_network(config).files["10-kavernis-nic.network"]
 
 
 def test_ipv4_rfc3021_gateway_cannot_be_interface_address():
     config = desired(
         [physical()],
-        [interface(ipv4={"mode": "static", "address": "192.168.10.0/31"})],
+        [interface(ipv4={"mode": "static", "addresses": ["192.168.10.0/31"]})],
         [{"id": "router", "interface": "lan", "address": "192.168.10.0"}],
         [],
     )
@@ -182,7 +180,7 @@ def test_ipv4_rfc3021_gateway_cannot_be_interface_address():
 def test_ipv4_host_prefix_gateway_cannot_be_interface_address(onlink):
     config = desired(
         [physical()],
-        [interface(ipv4={"mode": "static", "address": "192.168.10.1/32"})],
+        [interface(ipv4={"mode": "static", "addresses": ["192.168.10.1/32"]})],
         [
             {
                 "id": "router",
@@ -200,7 +198,7 @@ def test_ipv4_host_prefix_gateway_cannot_be_interface_address(onlink):
 def test_ipv4_host_prefix_external_gateway_requires_onlink():
     config = desired(
         [physical()],
-        [interface(ipv4={"mode": "static", "address": "192.168.10.1/32"})],
+        [interface(ipv4={"mode": "static", "addresses": ["192.168.10.1/32"]})],
         [
             {
                 "id": "router",
@@ -214,7 +212,7 @@ def test_ipv4_host_prefix_external_gateway_requires_onlink():
     plan_network(config)
     without_onlink = desired(
         [physical()],
-        [interface(ipv4={"mode": "static", "address": "192.168.10.1/32"})],
+        [interface(ipv4={"mode": "static", "addresses": ["192.168.10.1/32"]})],
         [{"id": "router", "interface": "lan", "address": "192.168.10.254"}],
         [],
     )
@@ -236,7 +234,7 @@ def test_ipv4_host_prefix_external_gateway_requires_onlink():
 def test_onlink_does_not_bypass_invalid_ipv4_next_hop(address, gateway):
     config = desired(
         [physical()],
-        [interface(ipv4={"mode": "static", "address": address})],
+        [interface(ipv4={"mode": "static", "addresses": [address]})],
         [{"id": "router", "interface": "lan", "address": gateway, "onlink": True}],
         [],
     )
@@ -247,7 +245,7 @@ def test_onlink_does_not_bypass_invalid_ipv4_next_hop(address, gateway):
 def test_ipv6_link_local_gateway_is_valid_without_onlink_and_renders_on_interface():
     config = desired(
         [physical()],
-        [interface(ipv6={"mode": "static", "address": "2001:db8::2/64"})],
+        [interface(ipv6={"mode": "static", "addresses": ["2001:db8::2/64"]})],
         [{"id": "router", "interface": "lan", "address": "fe80::1"}],
         [{"id": "default", "network": "::/0", "gateway": "router"}],
     )
@@ -262,7 +260,7 @@ def test_ipv6_link_local_gateway_is_valid_without_onlink_and_renders_on_interfac
 def test_distinct_ipv6_gateway_is_valid(gateway):
     config = desired(
         [physical()],
-        [interface(ipv6={"mode": "static", "address": "2001:db8::1/64"})],
+        [interface(ipv6={"mode": "static", "addresses": ["2001:db8::1/64"]})],
         [{"id": "router", "interface": "lan", "address": gateway}],
         [],
     )
@@ -272,7 +270,7 @@ def test_distinct_ipv6_gateway_is_valid(gateway):
 def test_ipv6_gateway_cannot_be_interface_address():
     config = desired(
         [physical()],
-        [interface(ipv6={"mode": "static", "address": "2001:db8::1/64"})],
+        [interface(ipv6={"mode": "static", "addresses": ["2001:db8::1/64"]})],
         [{"id": "router", "interface": "lan", "address": "2001:db8::1"}],
         [],
     )
@@ -284,9 +282,45 @@ def test_ipv6_gateway_cannot_be_interface_address():
 def test_onlink_does_not_bypass_invalid_ipv6_next_hop(gateway):
     config = desired(
         [physical()],
-        [interface(ipv6={"mode": "static", "address": "2001:db8::2/64"})],
+        [interface(ipv6={"mode": "static", "addresses": ["2001:db8::2/64"]})],
         [{"id": "router", "interface": "lan", "address": gateway, "onlink": True}],
         [],
     )
     with pytest.raises(ValueError, match="invalid next-hop"):
+        plan_network(config)
+
+
+@pytest.mark.parametrize(
+    "family, addresses, next_hop, destination",
+    [
+        ("ipv4", ["192.0.2.1/24", "10.10.0.1/16"], "10.10.0.2", "0.0.0.0/0"),
+        ("ipv4", ["192.0.2.1/25", "192.0.2.2/24"], "192.0.2.127", "0.0.0.0/0"),
+        ("ipv6", ["2001:db8::1/64", "2001:db8:20::1/64"], "2001:db8:20::2", "::/0"),
+    ],
+)
+def test_gateway_can_use_any_suitable_static_subnet(
+    family, addresses, next_hop, destination
+):
+    config = desired(
+        [physical()],
+        [interface(**{family: {"mode": "static", "addresses": addresses}})],
+        [{"id": "router", "interface": "lan", "address": next_hop}],
+        [{"id": "default", "network": destination, "gateway": "router"}],
+    )
+    native = plan_network(config).files["10-kavernis-nic.network"]
+    assert f"Gateway={next_hop}\n" in native
+    assert "GatewayOnLink" not in native
+
+
+def test_gateway_cannot_use_another_local_address_with_onlink():
+    config = desired(
+        [physical()],
+        [
+            interface(
+                ipv4={"mode": "static", "addresses": ["192.0.2.1/24", "10.0.0.1/24"]}
+            )
+        ],
+        [{"id": "router", "interface": "lan", "address": "10.0.0.1", "onlink": True}],
+    )
+    with pytest.raises(ValueError, match="gateway cannot be interface address"):
         plan_network(config)

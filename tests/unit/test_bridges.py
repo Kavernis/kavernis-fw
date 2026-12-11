@@ -35,8 +35,8 @@ def test_bridge_pipeline():
             interface(
                 "lan",
                 "lan-bridge",
-                ipv4={"mode": "static", "address": "192.168.10.1/24"},
-                ipv6={"mode": "static", "address": "2001:db8::1/64"},
+                ipv4={"mode": "static", "addresses": ["192.168.10.1/24"]},
+                ipv6={"mode": "static", "addresses": ["2001:db8::1/64"]},
             )
         ],
     )
@@ -52,7 +52,7 @@ def test_bridge_pipeline():
     )
     for identifier, name in [("port-one", "eth1"), ("port-two", "eth2")]:
         assert candidate.files[f"10-kavernis-{identifier}.network"] == (
-            f"[Match]\nName={name}\n\n[Network]\nIPv6AcceptRA=no\n"
+            f"[Match]\nName={name}\n\n[Network]\nKeepConfiguration=yes\nIPv6AcceptRA=no\n"
             "DHCP=no\nLinkLocalAddressing=no\nBridge=br0\n"
         )
 
@@ -114,10 +114,10 @@ def test_reject_shared_member_and_nested_bridge():
     [
         {},
         {"ipv4": {"mode": "dhcp"}},
-        {"ipv4": {"mode": "static", "address": "192.168.10.2/24"}},
+        {"ipv4": {"mode": "static", "addresses": ["192.168.10.2/24"]}},
         {"ipv6": {"mode": "slaac"}},
         {"ipv6": {"mode": "dhcp6"}},
-        {"ipv6": {"mode": "static", "address": "2001:db8::2/64"}},
+        {"ipv6": {"mode": "static", "addresses": ["2001:db8::2/64"]}},
     ],
 )
 def test_bridge_member_cannot_have_l3_assignment_even_if_disabled(families):

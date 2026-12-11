@@ -33,6 +33,12 @@
           "title": "Id",
           "type": "string"
         },
+        "mtu": {
+          "maximum": 65535,
+          "minimum": 68,
+          "title": "Mtu",
+          "type": "integer"
+        },
         "name": {
           "maxLength": 15,
           "minLength": 1,
@@ -71,6 +77,12 @@
           "pattern": "^[a-z][a-z0-9-]*$",
           "title": "Id",
           "type": "string"
+        },
+        "mtu": {
+          "maximum": 2147483647,
+          "minimum": 68,
+          "title": "Mtu",
+          "type": "integer"
         },
         "type": {
           "const": "physical",
@@ -127,6 +139,12 @@
           "pattern": "^[a-z][a-z0-9-]*$",
           "title": "Id",
           "type": "string"
+        },
+        "mtu": {
+          "maximum": 2147483647,
+          "minimum": 68,
+          "title": "Mtu",
+          "type": "integer"
         },
         "name": {
           "maxLength": 15,

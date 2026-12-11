@@ -46,12 +46,20 @@ case "$name" in
   virsh)
     args="$*"
     case "$args" in
-      *net-info*) printf 'Active: yes\\n' ;;
+      *net-info*)
+        printf 'Active: yes\\n'
+        if [[ ${FAKE_LONG_LIBVIRT_OUTPUT:-0} == 1 ]]; then
+          printf '%131072s\\n' ''
+        fi ;;
       *dominfo*) [[ ${FAKE_COLLISION:-0} == 1 ]] && exit 0 || exit 1 ;;
       *domifaddr*)
         printf ' Name MAC Protocol Address\\n--------------------------------\\n'
         printf ' vnet0 00:00 ipv4 192.0.2.10/24\\n' ;;
-      *dumpxml*) printf "<disk><source file='%s'/></disk>\\n" "$(cat "$FAKE_STATE")" ;;
+      *dumpxml*)
+        printf "<disk><source file='%s'/></disk>\\n" "$(cat "$FAKE_STATE")"
+        if [[ ${FAKE_LONG_LIBVIRT_OUTPUT:-0} == 1 ]]; then
+          printf '%131072s\\n' ''
+        fi ;;
       *domstate*) printf 'shut off\\n' ;;
       *) : ;;
     esac ;;
@@ -66,7 +74,7 @@ case "$name" in
     fi ;;
   scp)
     last="${@: -1}"
-    if [[ "$*" == *':/tmp/kavernis-network-vm-'*'/reports/.'* ]]; then
+    if [[ "$*" == *':/tmp/kavernis-network-vm-'*'/reports/*'* ]]; then
       mkdir -p "$last"
       printf '[]\\n' > "$last/junit.xml"
       printf '{}\\n' > "$last/metadata.json"
@@ -117,6 +125,16 @@ def test_successful_fake_campaign_preserves_base_and_collects_results(
     assert (tmp_path / "base.qcow2").read_bytes() == b"immutable-base"
     reports = list((tmp_path / "results").glob("network-vm-*/reports/metadata.json"))
     assert len(reports) == 1
+    assert not list((tmp_path / "results").glob("network-vm-*/*.qcow2"))
+
+
+def test_libvirt_checks_read_past_matching_output(
+    tmp_path: Path, script_sandbox, fake_host_tools: Path
+) -> None:
+    result = run_harness(
+        tmp_path, script_sandbox, fake_host_tools, FAKE_LONG_LIBVIRT_OUTPUT="1"
+    )
+    assert result.returncode == 0, result.stderr
     assert not list((tmp_path / "results").glob("network-vm-*/*.qcow2"))
 
 

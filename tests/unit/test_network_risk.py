@@ -8,8 +8,8 @@ from network_helpers import desired, interface, physical, resolved_model
 
 NIC_FILE = "10-kavernis-nic.network"
 PHYSICAL = [physical(), physical("other", "eth1")]
-STATIC4 = {"mode": "static", "address": "192.0.2.1/24"}
-STATIC6 = {"mode": "static", "address": "2001:db8::1/64"}
+STATIC4 = {"mode": "static", "addresses": ["192.0.2.1/24"]}
+STATIC6 = {"mode": "static", "addresses": ["2001:db8::1/64"]}
 
 
 def assess(before, after):
@@ -33,8 +33,8 @@ def test_noop_and_display_name_are_safe():
 @pytest.mark.parametrize(
     "family, before, after",
     [
-        ("ipv4", STATIC4, {**STATIC4, "address": "192.0.2.254/24"}),
-        ("ipv6", STATIC6, {**STATIC6, "address": "2001:db8::2/64"}),
+        ("ipv4", STATIC4, {**STATIC4, "addresses": ["192.0.2.254/24"]}),
+        ("ipv6", STATIC6, {**STATIC6, "addresses": ["2001:db8::2/64"]}),
         ("ipv4", STATIC4, {"mode": "dhcp"}),
         ("ipv4", {"mode": "dhcp"}, {"mode": "dhcp", "dhcp": {"use_routes": False}}),
         ("ipv6", {"mode": "disabled"}, {"mode": "slaac"}),

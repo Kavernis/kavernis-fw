@@ -1,7 +1,11 @@
 [Match]
 Name={{ device }}
 
-[Network]
+{% if mtu is not none %}[Link]
+MTUBytes={{ mtu }}
+
+{% endif %}[Network]
+KeepConfiguration=yes
 {% for address in addresses %}Address={{ address }}
 {% endfor %}{% if ipv6_accept_ra is not none %}IPv6AcceptRA={{ ipv6_accept_ra }}
 {% endif %}{% if dhcp is not none %}DHCP={{ dhcp }}
