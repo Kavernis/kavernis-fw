@@ -86,7 +86,9 @@ All three device types render an explicit `mtu` as `MTUBytes=` in the
 `.network` file's `[Link]` section. Networkd can set it on each live link,
 including virtual links created from their corresponding `.netdev` files.
 Without a target the template omits the directive. MTU-only changes use
-reload and the existing runtime inspector without a device recreation step.
+reload and the existing runtime inspector. During a device transition
+Kavernis can retry an explicit virtual MTU through a scoped
+`networkctl reconfigure` after its dependencies converge.
 [systemd.network 257](https://www.freedesktop.org/software/systemd/man/257/systemd.network.html) · [systemd.netdev 257](https://www.freedesktop.org/software/systemd/man/257/systemd.netdev.html)
 
 Device files, child attachments and routes have stable ordering. Display names,

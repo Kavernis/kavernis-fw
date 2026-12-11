@@ -7,8 +7,10 @@ import pytest
 from kavernis.backends.network_runtime import (
     NetworkRuntimeSnapshot,
     RuntimeLink,
+    RuntimeVerificationError,
     convergence_issues,
     parse_snapshot,
+    verify_runtime,
 )
 from kavernis.core.network import plan_network
 from kavernis.core.network_transition import (
@@ -159,3 +161,77 @@ def test_runtime_enforces_explicit_target_and_accepts_released_mtu():
     converged = replace(snapshot, links=(replace(link, mtu=9000),))
     assert not convergence_issues(explicit, converged, directory)
     assert not convergence_issues(unspecified, converged, directory, explicit)
+
+
+@pytest.mark.parametrize("foreign_bridge", [False, True])
+def test_virtual_mtu_retry_waits_for_dependencies_and_checks_ownership(foreign_bridge):
+    directory = Path("/test/network")
+    model = resolved_model(
+        desired(
+            [
+                {**physical(), "mtu": 9000},
+                {**VLAN, "mtu": 8000},
+                {**BRIDGE, "mtu": 1500},
+            ]
+        )
+    )
+
+    def link(identifier, name, ifindex, mtu, **details):
+        return RuntimeLink(
+            name,
+            ifindex=ifindex,
+            mtu=mtu,
+            setup_state="configured",
+            network_file=str(directory / f"10-kavernis-{identifier}.network"),
+            **details,
+        )
+
+    nic = link("nic", "eth0", 1, 9000)
+    vlan = link(
+        "guest", "vlan10", 2, 1500, kind="vlan", vlan_id=10, parent="eth0", master="br0"
+    )
+    bridge = link("bridge", "br0", 3, 8000, kind="bridge", stp=True)
+    if foreign_bridge:
+        bridge = replace(bridge, dropins=("/foreign/bridge.conf",))
+    calls = []
+
+    class Inspector:
+        def inspect(self, timeout):
+            vlan_mtu = 8000 if 2 in calls else 1500
+            bridge_mtu = 1500 if 3 in calls else 8000
+            return NetworkRuntimeSnapshot(
+                (
+                    nic,
+                    replace(vlan, mtu=vlan_mtu),
+                    replace(bridge, mtu=bridge_mtu),
+                )
+            )
+
+    clock = 0.0
+
+    def now():
+        return clock
+
+    def sleep(interval):
+        nonlocal clock
+        clock += interval
+
+    def reconfigure(ifindex, timeout):
+        assert timeout > 0
+        calls.append(ifindex)
+
+    options = dict(
+        timeout=1.0,
+        clock=now,
+        sleep=sleep,
+        reconfigure=reconfigure,
+    )
+    if foreign_bridge:
+        with pytest.raises(
+            RuntimeVerificationError, match="unverified networkd drop-ins"
+        ):
+            verify_runtime(model, Inspector(), directory, **options)
+        assert calls == [2]
+    else:
+        verify_runtime(model, Inspector(), directory, **options)
+        assert calls == [2, 3]

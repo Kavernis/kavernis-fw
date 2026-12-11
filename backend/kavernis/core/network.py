@@ -409,6 +409,12 @@ class NetworkStateService:
             )
         )
 
+        reconfigure = (
+            self.backend.reconfigure_link
+            if transition_plan.mtu_changes or transition_plan.has_structural_operations
+            else None
+        )
+
         def verify() -> None:
             verify_runtime(
                 model,
@@ -416,6 +422,7 @@ class NetworkStateService:
                 self.paths.networkd_path,
                 previous,
                 timeout=self.verification_timeout,
+                reconfigure=reconfigure,
             )
 
         def verify_recovery() -> None:
@@ -430,6 +437,7 @@ class NetworkStateService:
                 self.paths.networkd_path,
                 model,
                 timeout=self.verification_timeout,
+                reconfigure=reconfigure,
             )
 
         def record() -> None:

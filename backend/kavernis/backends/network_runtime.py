@@ -520,6 +520,51 @@ def _stp_wait(model: NetworkModel, snapshot: NetworkRuntimeSnapshot) -> float:
     return delay
 
 
+def _virtual_mtu_retries(
+    model: NetworkModel,
+    snapshot: NetworkRuntimeSnapshot,
+    directory: Path,
+) -> set[int]:
+    """Find matched virtual links whose dependencies can support another attempt."""
+    if topology_issues(model, snapshot):
+        return set()
+    links = {link.name: link for link in snapshot.links}
+    by_id = {device.id: device for device in model.devices}
+    retries: set[int] = set()
+    for device in model.devices:
+        if device.mtu is None or not isinstance(
+            device.settings, (BridgeSettings, VLANSettings)
+        ):
+            continue
+        link = links[device.name]
+        if (
+            link.ifindex is None
+            or link.ifindex <= 0
+            or link.mtu is None
+            or link.mtu == device.mtu
+            or link.network_file != str(directory / f"10-kavernis-{device.id}.network")
+            or link.dropins
+            or link.setup_state not in ("configuring", "configured")
+        ):
+            continue
+        if isinstance(device.settings, VLANSettings):
+            parent = by_id[device.settings.parent]
+            parent_mtu = links[parent.name].mtu
+            if (
+                parent_mtu is None
+                or parent_mtu < device.mtu
+                or (parent.mtu is not None and parent.mtu != parent_mtu)
+            ):
+                continue
+        elif any(
+            member.mtu is not None and links[member.name].mtu != member.mtu
+            for member in (by_id[item] for item in device.settings.members)
+        ):
+            continue
+        retries.add(link.ifindex)
+    return retries
+
+
 def verify_runtime(
     model: NetworkModel,
     inspector: NetworkRuntimeInspector,
@@ -527,6 +572,7 @@ def verify_runtime(
     previous: NetworkModel | None = None,
     *,
     timeout: float | None = None,
+    reconfigure: Callable[[int, float], None] | None = None,
     interval: float = 0.1,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
@@ -538,6 +584,8 @@ def verify_runtime(
     base_deadline = clock() + budget
     deadline = base_deadline
     issues = ["no runtime snapshot obtained"]
+    pending_retries: set[int] = set()
+    retried: set[int] = set()
     while (remaining := deadline - clock()) > 0:
         snapshot = inspector.inspect(remaining)
         issues = convergence_issues(model, snapshot, directory, previous)
@@ -545,6 +593,17 @@ def verify_runtime(
             return
         if timeout is None and issues and clock() < deadline:
             deadline = max(deadline, base_deadline + _stp_wait(model, snapshot))
+        if reconfigure is not None:
+            ready = _virtual_mtu_retries(model, snapshot, directory) - retried
+            # Give networkd's first attempt time to settle. A bridge can track
+            # its members until an actual MTU change pins it. A VLAN can see a
+            # lower parent MTU when its initial request runs during reload.
+            for ifindex in sorted(ready & pending_retries):
+                if (remaining := deadline - clock()) <= 0:
+                    break
+                reconfigure(ifindex, remaining)
+                retried.add(ifindex)
+            pending_retries = ready
         sleep(min(interval, max(0, deadline - clock())))
     raise RuntimeVerificationError(
         "network convergence timed out: " + "; ".join(issues)

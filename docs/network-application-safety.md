@@ -162,7 +162,11 @@ verification before success is recorded.
 
 Networkd reads `[Link] MTUBytes=` from each managed `.network` file on reload.
 The same in-place operation applies to physical links, VLANs and bridges.
-Topology changes still use the existing lifecycle plan. The runtime inspector
+Topology changes still use the existing lifecycle plan. On an MTU or structural
+transition, Kavernis can reconfigure a verified virtual link once within the
+verification budget after its dependencies settle. This handles cases like a
+bridge that still follows a member's MTU because the bridge's explicit target
+previously equaled the automatically selected value. The runtime inspector
 reads the link's MTU from iproute2 and reports both the expected and observed
 values if convergence fails. A driver's reported range is checked during
 physical-device planning. Kernel constraints can take effect only at

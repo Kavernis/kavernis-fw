@@ -891,3 +891,24 @@ def test_mtu_with_vlan_replacement_and_bridge_membership(vm_network):
     assert links["kv-test-d"].master == "kv-test-br"
     assert links["kv-test-br"].mtu == 7000
     assert links["kv-test-br"].ifindex == bridge_index
+
+
+def test_explicit_bridge_mtu_survives_member_mtu_change(vm_network):
+    state = vm_network
+    devices = devices_by_id(state)
+    devices["test-bridge"]["mtu"] = 1500
+    write_devices(state, devices)
+    state.apply(confirmed=True)
+    bridge_index = ifindex("kv-test-br")
+
+    # Linux initially sees the requested bridge MTU already in effect and may
+    # keep following its only member. Raising the port's MTU must converge
+    # even with no change to the bridge's own .network file.
+    devices["test-nic"]["mtu"] = 9000
+    devices["test-vlan"]["mtu"] = 8000
+    write_devices(state, devices)
+    state.apply(confirmed=True)
+    links = observed_links(state)
+    assert links["kv-test-br"].mtu == 1500
+    assert links["kv-test-br"].ifindex == bridge_index
+    assert links["kv-test-vlan"].mtu == 8000

@@ -84,6 +84,15 @@ class NativeNetworkdOperations:
             timeout=self.timeout,
         )
 
+    def reconfigure(self, ifindex: int) -> None:
+        subprocess.run(
+            ["networkctl", "reconfigure", str(ifindex)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=self.timeout,
+        )
+
     def execute_lifecycle(
         self,
         plan: NetworkTransitionPlan,
@@ -548,6 +557,8 @@ class NetworkBackend(Protocol):
         self, expected_hashes: Mapping[str, str], directory: Path
     ) -> tuple[ArtifactDrift, ...]: ...
 
+    def reconfigure_link(self, ifindex: int, timeout: float) -> None: ...
+
     def activate(
         self,
         candidate: NetworkdConfiguration,
@@ -589,6 +600,9 @@ class SystemdNetworkdBackend:
         self, expected_hashes: Mapping[str, str], directory: Path
     ) -> tuple[ArtifactDrift, ...]:
         return inspect_artifact_drift(expected_hashes, directory)
+
+    def reconfigure_link(self, ifindex: int, timeout: float) -> None:
+        NativeNetworkdOperations(timeout).reconfigure(ifindex)
 
     def activate(
         self,
