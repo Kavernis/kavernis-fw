@@ -13,6 +13,7 @@ interfaces:
     device: lan-nic
     ipv4:
       mode: static
-      address: 192.168.10.1/24
+      addresses:
+        - 192.168.10.1/24
     ipv6:
       mode: slaac

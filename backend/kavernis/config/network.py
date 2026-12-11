@@ -4,6 +4,7 @@ from typing import Annotated, Literal, TypeVar
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
 from kavernis.config.addressing import (
@@ -15,6 +16,7 @@ from kavernis.config.addressing import (
 from kavernis.config.errors import ConfigurationError
 from kavernis.config.gateways import GatewayConfig
 from kavernis.config.routes import RouteConfig
+from kavernis.models.device import MAX_BRIDGE_MTU, MAX_MTU, MIN_MTU
 
 Identifier = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")]
 DeviceName = Annotated[
@@ -65,8 +67,22 @@ class BridgeConfig(BaseModel):
         return members
 
 
-class PhysicalDeviceConfig(StrictConfig):
+class BaseDeviceConfig(StrictConfig):
     id: Identifier
+    mtu: (
+        Annotated[int, Field(strict=True, ge=MIN_MTU, le=MAX_MTU)]
+        | SkipJsonSchema[None]
+    ) = Field(default_factory=lambda: None)
+
+    @field_validator("mtu")
+    @classmethod
+    def validate_explicit_mtu(cls, value: int | None) -> int:
+        if value is None:
+            raise ValueError("mtu must be an integer when configured")
+        return value
+
+
+class PhysicalDeviceConfig(BaseDeviceConfig):
     type: Literal["physical"]
     name: DeviceName
 
@@ -78,8 +94,7 @@ class PhysicalDeviceConfig(StrictConfig):
         return value
 
 
-class VirtualDeviceConfig(StrictConfig):
-    id: Identifier
+class VirtualDeviceConfig(BaseDeviceConfig):
     name: VirtualName
 
     @field_validator("name")
@@ -97,6 +112,10 @@ class VLANDeviceConfig(VirtualDeviceConfig):
 
 class BridgeDeviceConfig(VirtualDeviceConfig):
     type: Literal["bridge"]
+    mtu: (
+        Annotated[int, Field(strict=True, ge=MIN_MTU, le=MAX_BRIDGE_MTU)]
+        | SkipJsonSchema[None]
+    ) = Field(default_factory=lambda: None)
     bridge: BridgeConfig
 
 

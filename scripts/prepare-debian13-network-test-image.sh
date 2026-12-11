@@ -38,7 +38,8 @@ systemd-detect-virt --vm >/dev/null || die "refusing to modify a non-VM host"
 
 backup_root=/var/lib/kavernis/golden-image-network-backup
 backup_dir="$backup_root/$(date -u +%Y%m%dT%H%M%SZ)"
-install -d -m 0700 "$backup_dir/interfaces.d" /etc/kavernis /etc/systemd/network
+install -d -m 0700 "$backup_dir/interfaces.d" /etc/kavernis
+install -d -m 0755 /etc/systemd/network
 if [[ -e /etc/network/interfaces ]]; then
     cp -a /etc/network/interfaces "$backup_dir/interfaces"
 fi
@@ -85,7 +86,7 @@ EOF
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    systemd-networkd systemd-resolved iproute2 git python3 python3-pytest \
+    systemd systemd-resolved iproute2 git python3 python3-pytest \
     python3-jinja2 python3-pydantic python3-yaml
 
 cat > /etc/systemd/network/10-kavernis-management.network <<EOF

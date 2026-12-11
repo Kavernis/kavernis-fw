@@ -1,10 +1,16 @@
+import re
 from enum import StrEnum
 from ipaddress import IPv4Interface, IPv6Interface
+from typing import Annotated
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    JsonValue,
+    WithJsonSchema,
+    field_validator,
     model_validator,
 )
 from pydantic_core import PydanticCustomError
@@ -36,23 +42,72 @@ class DHCPv4Config(BaseModel):
     route_metric: int | None = Field(default=None, strict=True, ge=0, le=4294967295)
 
 
+# ipaddress accepts bare addresses and IPv4 netmasks. Desired state uses an
+# explicit numeric CIDR prefix, and link scope comes from the device reference.
+CIDR_PATTERN = r"^[^/%\s]+/[0-9]+$"
+
+
+def _require_cidr(value: object) -> str:
+    if not isinstance(value, str) or re.fullmatch(CIDR_PATTERN, value) is None:
+        raise ValueError("expected an IP address with a numeric CIDR prefix")
+    return value
+
+
+IPv4CIDR = Annotated[
+    IPv4Interface,
+    BeforeValidator(_require_cidr),
+    WithJsonSchema(
+        {"type": "string", "format": "ipv4interface", "pattern": CIDR_PATTERN}
+    ),
+]
+IPv6CIDR = Annotated[
+    IPv6Interface,
+    BeforeValidator(_require_cidr),
+    WithJsonSchema(
+        {"type": "string", "format": "ipv6interface", "pattern": CIDR_PATTERN}
+    ),
+]
+
+STATIC_ADDRESSES_SCHEMA: dict[str, JsonValue] = {
+    "if": {"properties": {"mode": {"const": "static"}}, "required": ["mode"]},
+    "then": {"required": ["addresses"]},
+    "else": {"not": {"required": ["addresses"]}},
+}
+
+
+def _validate_static_mode(family: str, static: bool, fields: set[str]) -> None:
+    if static and "addresses" not in fields:
+        raise PydanticCustomError(
+            "static_addresses_required",
+            f"{family}.addresses is required when {family}.mode is 'static'",
+        )
+    if not static and "addresses" in fields:
+        raise PydanticCustomError(
+            "addresses_not_allowed",
+            f"{family}.addresses is only allowed when {family}.mode is 'static'",
+        )
+
+
+def _require_ordered_addresses(value: object) -> object:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("addresses must be an ordered list")
+    return value
+
+
+def _reject_duplicate_addresses(
+    addresses: tuple[IPv4Interface, ...] | tuple[IPv6Interface, ...],
+) -> None:
+    if len({address.ip for address in addresses}) != len(addresses):
+        raise ValueError("duplicate static IP address")
+
+
 class IPv4Config(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
         json_schema_extra={
             "allOf": [
-                {
-                    "if": {
-                        "properties": {"mode": {"const": "static"}},
-                        "required": ["mode"],
-                    },
-                    "then": {
-                        "required": ["address"],
-                        "properties": {"address": {"type": "string"}},
-                    },
-                    "else": {"properties": {"address": {"type": "null"}}},
-                },
+                STATIC_ADDRESSES_SCHEMA,
                 {
                     "if": {
                         "properties": {"mode": {"const": "dhcp"}},
@@ -65,21 +120,26 @@ class IPv4Config(BaseModel):
     )
 
     mode: IPv4Mode
-    address: IPv4Interface | None = None
+    addresses: Annotated[
+        tuple[IPv4CIDR, ...], BeforeValidator(_require_ordered_addresses)
+    ] = Field(
+        default_factory=tuple, min_length=1, json_schema_extra={"uniqueItems": True}
+    )
     dhcp: DHCPv4Config = Field(default_factory=DHCPv4Config)
+
+    @field_validator("addresses")
+    @classmethod
+    def validate_unique_addresses(
+        cls, addresses: tuple[IPv4Interface, ...]
+    ) -> tuple[IPv4Interface, ...]:
+        _reject_duplicate_addresses(addresses)
+        return addresses
 
     @model_validator(mode="after")
     def validate_address_for_mode(self) -> "IPv4Config":
-        if self.mode is IPv4Mode.STATIC and self.address is None:
-            raise PydanticCustomError(
-                "static_address_required",
-                "ipv4.address is required when ipv4.mode is 'static'",
-            )
-        if self.mode is not IPv4Mode.STATIC and self.address is not None:
-            raise PydanticCustomError(
-                "address_not_allowed",
-                "ipv4.address is only allowed when ipv4.mode is 'static'",
-            )
+        _validate_static_mode(
+            "ipv4", self.mode is IPv4Mode.STATIC, self.model_fields_set
+        )
         if self.mode is not IPv4Mode.DHCP and "dhcp" in self.model_fields_set:
             raise PydanticCustomError(
                 "dhcp_not_allowed",
@@ -92,36 +152,27 @@ class IPv6Config(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
-        json_schema_extra={
-            "allOf": [
-                {
-                    "if": {
-                        "properties": {"mode": {"const": "static"}},
-                        "required": ["mode"],
-                    },
-                    "then": {
-                        "required": ["address"],
-                        "properties": {"address": {"type": "string"}},
-                    },
-                    "else": {"properties": {"address": {"type": "null"}}},
-                }
-            ]
-        },
+        json_schema_extra={"allOf": [STATIC_ADDRESSES_SCHEMA]},
     )
 
     mode: IPv6Mode
-    address: IPv6Interface | None = None
+    addresses: Annotated[
+        tuple[IPv6CIDR, ...], BeforeValidator(_require_ordered_addresses)
+    ] = Field(
+        default_factory=tuple, min_length=1, json_schema_extra={"uniqueItems": True}
+    )
+
+    @field_validator("addresses")
+    @classmethod
+    def validate_unique_addresses(
+        cls, addresses: tuple[IPv6Interface, ...]
+    ) -> tuple[IPv6Interface, ...]:
+        _reject_duplicate_addresses(addresses)
+        return addresses
 
     @model_validator(mode="after")
     def validate_address_for_mode(self) -> "IPv6Config":
-        if self.mode is IPv6Mode.STATIC and self.address is None:
-            raise PydanticCustomError(
-                "static_address_required",
-                "ipv6.address is required when ipv6.mode is 'static'",
-            )
-        if self.mode is not IPv6Mode.STATIC and self.address is not None:
-            raise PydanticCustomError(
-                "address_not_allowed",
-                "ipv6.address is only allowed when ipv6.mode is 'static'",
-            )
+        _validate_static_mode(
+            "ipv6", self.mode is IPv6Mode.STATIC, self.model_fields_set
+        )
         return self

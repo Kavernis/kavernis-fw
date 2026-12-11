@@ -5,6 +5,7 @@ No test invokes native networking on the host.
 """
 
 import subprocess
+from dataclasses import replace
 from io import StringIO
 
 import pytest
@@ -556,3 +557,120 @@ def test_external_change_during_planning_aborts_before_snapshot_or_apply(
     assert not state.paths.history_path.exists()
     assert not state.paths.database_path.exists()
     assert reload_control["calls"] == 0
+
+
+@pytest.mark.parametrize(
+    "first, next_addresses, diff_line",
+    [
+        (
+            "192.168.10.1/24",
+            "192.168.10.1/24, 192.168.10.2/24",
+            "+Address=192.168.10.2/24",
+        ),
+        (
+            "192.168.10.1/24, 192.168.10.2/24",
+            "192.168.10.1/24",
+            "-Address=192.168.10.2/24",
+        ),
+    ],
+)
+def test_secondary_address_requires_confirmation(
+    tmp_path, monkeypatch, capsys, reload_control, first, next_addresses, diff_line
+):
+    state = service(tmp_path)
+    directory = state.paths.interfaces_path.parent
+    write_desired(directory, first)
+    state.apply(confirmed=True)
+    before = state.store.get_domain_state("network")
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    previous_artifact = native.read_bytes()
+    write_desired(directory, next_addresses)
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+
+    assert cli.main(["apply", "network"]) == 1
+    assert diff_line in capsys.readouterr().err
+    assert native.read_bytes() == previous_artifact
+    assert state.store.get_domain_state("network") == before
+    assert reload_control["calls"] == 1
+
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    assert [
+        line for line in native.read_text().splitlines() if line.startswith("Address=")
+    ] == [f"Address={address}" for address in next_addresses.split(", ")]
+
+
+def set_mtu(state, mtu):
+    path = state.paths.devices_path
+    write_desired(path.parent)
+    if mtu is not None:
+        text = path.read_text().replace("name: eth1}", f"name: eth1, mtu: {mtu}}}")
+        path.write_text(text)
+
+
+@pytest.mark.parametrize("mtu", [9000, None], ids=["change", "release"])
+def test_mtu_transition_requires_acknowledgement(
+    tmp_path, monkeypatch, capsys, reload_control, mtu
+):
+    state = service(tmp_path)
+    set_mtu(state, 1500)
+    state.apply(confirmed=True)
+    before = state.store.get_domain_state("network")
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    previous_artifact = native.read_bytes()
+    set_mtu(state, mtu)
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+    delta = f"1500 -> {mtu if mtu is not None else 'unspecified'}"
+    warning = "until reinitialization or reboot"
+
+    assert cli.main(["plan", "network"]) == 0
+    plan = capsys.readouterr()
+    assert delta in plan.err
+    assert (warning in plan.err) == (mtu is None)
+    assert cli.main(["apply", "network"]) == 1
+    refusal = capsys.readouterr()
+    assert delta in refusal.err
+    assert (warning in refusal.err) == (mtu is None)
+    assert state.store.get_domain_state("network") == before
+    assert native.read_bytes() == previous_artifact
+    assert reload_control["calls"] == 1
+
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    applied = capsys.readouterr()
+    assert (warning in applied.err) == (mtu is None)
+    assert ("MTUBytes=" in native.read_text()) == (mtu is not None)
+    assert reload_control["calls"] == 2
+
+    assert cli.main(["rollback", "network", before.revision]) == 1
+    assert "kavernis rollback network" in capsys.readouterr().err
+    assert cli.main(["rollback", "network", before.revision, "--confirm"]) == 0
+    assert native.read_bytes() == previous_artifact
+
+
+def test_confirmed_mtu_mismatch_recovers_previous_explicit_setting(
+    tmp_path, monkeypatch, capsys, reload_control
+):
+    state = service(tmp_path)
+    set_mtu(state, 1500)
+    state.apply(confirmed=True)
+    before = state.store.get_domain_state("network")
+    native = state.paths.networkd_path / "10-kavernis-lan-nic.network"
+    previous_artifact = native.read_bytes()
+    set_mtu(state, 9000)
+    inspect = state.inspector.inspect
+
+    def reject_target(timeout):
+        snapshot = inspect(timeout)
+        return replace(
+            snapshot,
+            links=tuple(replace(link, mtu=1500) for link in snapshot.links),
+        )
+
+    monkeypatch.setattr(state.inspector, "inspect", reject_target)
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+    assert cli.main(["apply", "network", "--confirm"]) == 1
+    result = capsys.readouterr()
+    assert "expected MTU 9000, observed 1500" in result.err
+    assert "runtime restoration verified" in result.err
+    assert native.read_bytes() == previous_artifact
+    assert state.store.get_domain_state("network") == before
+    assert reload_control["calls"] == 3

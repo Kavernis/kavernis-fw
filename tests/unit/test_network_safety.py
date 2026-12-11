@@ -48,7 +48,12 @@ def test_verification_failure_recovers_without_advancing_applied(
     state.apply(confirmed=True)
     previous = state.store.get_domain_state("network")
     old_artifacts = artifacts(state)
-    write_desired(state.paths.interfaces_path.parent, "192.168.20.1/24")
+    path = state.paths.interfaces_path
+    path.write_text(
+        path.read_text().replace(
+            "[192.168.10.1/24]", "[192.168.10.1/24, 192.168.20.1/24]"
+        )
+    )
     original = state.inspector.inspect
 
     def inspect(timeout):

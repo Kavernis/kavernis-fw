@@ -76,6 +76,14 @@ class TransitionOperation:
 
 
 @dataclass(frozen=True)
+class MtuChange:
+    device_id: str
+    device_name: str
+    before: int | None
+    after: int | None
+
+
+@dataclass(frozen=True)
 class NetworkTransitionPlan:
     """Validated operations and identities scoped to one apply transaction."""
 
@@ -84,6 +92,7 @@ class NetworkTransitionPlan:
     previous_virtual_names: tuple[str, ...]
     candidate_virtual_names: tuple[str, ...]
     recovery_virtual_names: tuple[str, ...]
+    mtu_changes: tuple[MtuChange, ...] = ()
 
     @property
     def requires_lifecycle(self) -> bool:
@@ -117,6 +126,12 @@ def classify_transitions(
             kind, detail = TransitionKind.NEW, f"create/adopt {after}"
         elif after is None:
             kind, detail = TransitionKind.REMOVE, f"remove {before}"
+        elif (
+            before.name == after.name
+            and before.settings == after.settings
+            and (before.mtu != after.mtu)
+        ):
+            kind, detail = TransitionKind.RELOAD, "update link MTU configuration"
         elif (
             before != after
             and before.name == after.name
@@ -153,6 +168,22 @@ def plan_transition(
             )
 
     links = {link.name: link for link in observed.links}
+    for device in new.values():
+        link = links.get(device.name)
+        if (
+            not isinstance(device.settings, PhysicalSettings)
+            or link is None
+            or device.mtu is None
+        ):
+            continue
+        if (link.min_mtu and device.mtu < link.min_mtu) or (
+            link.max_mtu and device.mtu > link.max_mtu
+        ):
+            raise UnsupportedNetworkTransition(
+                f"physical device {device.name}: requested MTU {device.mtu} is outside "
+                f"the reported driver limits "
+                f"({link.min_mtu or 'unknown'}–{link.max_mtu or 'unknown'})"
+            )
     previous_virtual_by_name = {
         device.name: device
         for device in old.values()
@@ -236,12 +267,20 @@ def draft_transition(
                 f"{before.kind.value} to {after.kind.value}"
             )
         if before is not None and isinstance(before.settings, PhysicalSettings):
-            if after is None or after != before:
+            if after is None or after.name != before.name:
                 raise UnsupportedNetworkTransition(
                     f"physical device '{identifier}' cannot be removed or recreated"
                 )
 
     operations = _structural_operations(old, new)
+    mtu_changes = []
+    for identifier, device in sorted(new.items()):
+        before = old.get(identifier)
+        previous_mtu = before.mtu if before and before.name == device.name else None
+        if previous_mtu != device.mtu:
+            mtu_changes.append(
+                MtuChange(identifier, device.name, previous_mtu, device.mtu)
+            )
     previous_virtual_names = tuple(
         sorted(
             device.name
@@ -262,6 +301,7 @@ def draft_transition(
         previous_virtual_names,
         candidate_virtual_names,
         (),
+        tuple(mtu_changes),
     )
 
 
@@ -322,7 +362,11 @@ def _structural_operations(
         identifier
         for identifier, device in old.items()
         if isinstance(device.settings, VLANSettings)
-        and (identifier not in new or new[identifier] != device)
+        and (
+            identifier not in new
+            or new[identifier].name != device.name
+            or new[identifier].settings != device.settings
+        )
     }
     retained_port_detachments = []
     for identifier, bridge in sorted(old.items()):

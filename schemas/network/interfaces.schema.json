@@ -52,10 +52,10 @@
       "allOf": [
         {
           "else": {
-            "properties": {
-              "address": {
-                "type": "null"
-              }
+            "not": {
+              "required": [
+                "addresses"
+              ]
             }
           },
           "if": {
@@ -69,13 +69,8 @@
             ]
           },
           "then": {
-            "properties": {
-              "address": {
-                "type": "string"
-              }
-            },
             "required": [
-              "address"
+              "addresses"
             ]
           }
         },
@@ -103,18 +98,16 @@
         "mode": {
           "$ref": "#/$defs/IPv4Mode"
         },
-        "address": {
-          "anyOf": [
-            {
-              "format": "ipv4interface",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Address"
+        "addresses": {
+          "items": {
+            "format": "ipv4interface",
+            "pattern": "^[^/%\\s]+/[0-9]+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Addresses",
+          "type": "array",
+          "uniqueItems": true
         },
         "dhcp": {
           "$ref": "#/$defs/DHCPv4Config"
@@ -140,10 +133,10 @@
       "allOf": [
         {
           "else": {
-            "properties": {
-              "address": {
-                "type": "null"
-              }
+            "not": {
+              "required": [
+                "addresses"
+              ]
             }
           },
           "if": {
@@ -157,13 +150,8 @@
             ]
           },
           "then": {
-            "properties": {
-              "address": {
-                "type": "string"
-              }
-            },
             "required": [
-              "address"
+              "addresses"
             ]
           }
         }
@@ -172,18 +160,16 @@
         "mode": {
           "$ref": "#/$defs/IPv6Mode"
         },
-        "address": {
-          "anyOf": [
-            {
-              "format": "ipv6interface",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Address"
+        "addresses": {
+          "items": {
+            "format": "ipv6interface",
+            "pattern": "^[^/%\\s]+/[0-9]+$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Addresses",
+          "type": "array",
+          "uniqueItems": true
         }
       },
       "required": [

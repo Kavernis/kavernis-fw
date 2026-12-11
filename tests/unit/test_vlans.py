@@ -30,22 +30,22 @@ def test_vlan_pipeline_with_unassigned_parent():
             interface(
                 "guests",
                 "guest",
-                ipv4={"mode": "static", "address": "192.168.20.1/24"},
-                ipv6={"mode": "static", "address": "2001:db8:20::1/64"},
+                ipv4={"mode": "static", "addresses": ["192.168.20.1/24"]},
+                ipv6={"mode": "static", "addresses": ["2001:db8:20::1/64"]},
             )
         ],
     )
     candidate = plan_network(config)
     assert candidate.files == {
         "10-kavernis-trunk.network": (
-            "[Match]\nName=eth1\n\n[Network]\nIPv6AcceptRA=no\n"
+            "[Match]\nName=eth1\n\n[Network]\nKeepConfiguration=yes\nIPv6AcceptRA=no\n"
             "DHCP=no\nLinkLocalAddressing=no\nVLAN=eth1.20\n"
         ),
         "10-kavernis-guest.netdev": (
             "[NetDev]\nName=eth1.20\nKind=vlan\n\n[VLAN]\nId=20\n"
         ),
         "10-kavernis-guest.network": (
-            "[Match]\nName=eth1.20\n\n[Network]\nAddress=192.168.20.1/24\n"
+            "[Match]\nName=eth1.20\n\n[Network]\nKeepConfiguration=yes\nAddress=192.168.20.1/24\n"
             "Address=2001:db8:20::1/64\nIPv6AcceptRA=no\n"
             "DHCP=no\nLinkLocalAddressing=ipv6\n"
         ),
@@ -137,7 +137,9 @@ def test_multiple_vlans_deterministic_with_addressed_parent_and_dhcp():
     data = devices()
     second_vlan(data)
     interfaces = [
-        interface("uplink", "trunk", ipv4={"mode": "static", "address": "10.1.0.1/24"}),
+        interface(
+            "uplink", "trunk", ipv4={"mode": "static", "addresses": ["10.1.0.1/24"]}
+        ),
         interface("staff-l3", "staff", ipv4={"mode": "dhcp"}, ipv6={"mode": "dhcp6"}),
     ]
     first = plan_network(desired(data, interfaces))

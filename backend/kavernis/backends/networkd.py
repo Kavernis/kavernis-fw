@@ -25,6 +25,8 @@ from kavernis.core.network_transition import (
     link_identity,
 )
 from kavernis.models.device import (
+    MAX_MTU,
+    MIN_MTU,
     BridgeSettings,
     DeviceKind,
     NetworkDevice,
@@ -620,6 +622,7 @@ class NetworkTemplateContext:
     """Fully resolved values needed to render one systemd-networkd file."""
 
     device: str
+    mtu: int | None
     addresses: tuple[str, ...]
     dhcp: str | None
     dhcp_v4: "DHCPv4TemplateContext | None"
@@ -668,7 +671,11 @@ class BridgeNetdevTemplateContext:
 
 
 def generate(model: NetworkModel) -> NetworkdConfiguration:
-    """Render a resolved network model, with one native configuration per device."""
+    """Render each device's topology and L3 configuration.
+
+    KeepConfiguration=yes preserves foreign addresses during networkd reload.
+    Networkd still retires its own static addresses omitted from the new file.
+    """
     interfaces = {interface.device: interface for interface in model.interfaces}
     children: dict[str, list[str]] = {device.id: [] for device in model.devices}
     bridges: dict[str, str] = {}
@@ -710,6 +717,7 @@ def generate(model: NetworkModel) -> NetworkdConfiguration:
             sorted(children[device.id]),
             bridges.get(device.id),
             tuple(routes[interface.id]) if interface else (),
+            mtu=device.mtu,
         )
         if isinstance(device.settings, VLANSettings):
             files[f"{stem}.netdev"] = render_template(
@@ -1030,7 +1038,9 @@ def _restore(directory: Path, previous: Mapping[str, bytes], refresh: set[str]) 
 def _validate_network(filename: str, content: str) -> None:
     """Accept only the constrained syntax emitted by the packaged template."""
     pattern = (
-        r"\[Match\]\nName=[A-Za-z0-9_.:-]+\n\n\[Network\]\n"
+        r"\[Match\]\nName=[A-Za-z0-9_.:-]+\n\n"
+        r"(?:\[Link\]\nMTUBytes=[0-9]+\n\n)?\[Network\]\n"
+        r"(?:KeepConfiguration=yes\n)?"
         r"(?:Address=[A-Za-z0-9_.:%/-]+\n)*"
         r"(?:IPv6AcceptRA=(?:yes|no)\n)?"
         r"(?:DHCP=(?:yes|no|ipv4|ipv6)\n)?"
@@ -1048,6 +1058,8 @@ def _validate_network(filename: str, content: str) -> None:
     try:
         for line in content.splitlines():
             key, _, value = line.partition("=")
+            if key == "MTUBytes" and not MIN_MTU <= int(value) <= MAX_MTU:
+                raise ValueError("invalid link MTU")
             if key == "Address":
                 ip_interface(value)
             elif key == "Destination":
@@ -1088,24 +1100,17 @@ def _render_network(
     vlans: Sequence[str] = (),
     bridge: str | None = None,
     routes: tuple[RouteTemplateContext, ...] = (),
+    *,
+    mtu: int | None = None,
 ) -> str:
     """Resolve network intent into the limited context used by the template."""
-    addresses: list[str] = []
+    addresses = tuple(
+        str(address)
+        for family in (addressing.ipv4, addressing.ipv6)
+        for address in family.addresses
+    )
     ipv6_accept_ra: str | None = None
-
-    if addressing.ipv4.mode is IPv4AddressMode.STATIC:
-        if addressing.ipv4.address is None:
-            raise NetworkdValidationError(
-                f"static IPv4 interface {device_name} has no address"
-            )
-        addresses.append(str(addressing.ipv4.address))
-
     if addressing.ipv6.mode is IPv6AddressMode.STATIC:
-        if addressing.ipv6.address is None:
-            raise NetworkdValidationError(
-                f"static IPv6 interface {device_name} has no address"
-            )
-        addresses.append(str(addressing.ipv6.address))
         ipv6_accept_ra = "no"
     elif addressing.ipv6.mode is IPv6AddressMode.SLAAC:
         ipv6_accept_ra = "yes"
@@ -1144,7 +1149,8 @@ def _render_network(
 
     context = NetworkTemplateContext(
         device=device_name,
-        addresses=tuple(addresses),
+        mtu=mtu,
+        addresses=addresses,
         dhcp=dhcp,
         dhcp_v4=dhcp_v4,
         ipv6_accept_ra=ipv6_accept_ra,

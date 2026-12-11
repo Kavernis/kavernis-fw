@@ -47,43 +47,51 @@ class DHCPv4Settings:
 @dataclass(frozen=True)
 class IPv4Settings:
     mode: IPv4AddressMode
-    address: IPv4Interface | None = None
+    addresses: tuple[IPv4Interface, ...] = ()
     dhcp: DHCPv4Settings | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, IPv4AddressMode):
             raise TypeError("IPv4 mode must be IPv4AddressMode")
-        if self.address is not None and not isinstance(self.address, IPv4Interface):
-            raise TypeError("IPv4 address must be IPv4Interface")
+        if not isinstance(self.addresses, tuple) or not all(
+            isinstance(address, IPv4Interface) for address in self.addresses
+        ):
+            raise TypeError("IPv4 addresses must be a tuple of IPv4Interface values")
+        if len({address.ip for address in self.addresses}) != len(self.addresses):
+            raise ValueError("duplicate static IPv4 address")
         if self.dhcp is not None:
             if not isinstance(self.dhcp, DHCPv4Settings):
                 raise TypeError("DHCP policy must be DHCPv4Settings")
         if self.mode is IPv4AddressMode.STATIC and (
-            self.address is None or self.dhcp is not None
+            not self.addresses or self.dhcp is not None
         ):
-            raise ValueError("static IPv4 requires an address and forbids DHCP policy")
+            raise ValueError("static IPv4 requires addresses and forbids DHCP policy")
         if self.mode is IPv4AddressMode.DHCP and (
-            self.address is not None or self.dhcp is None
+            bool(self.addresses) or self.dhcp is None
         ):
-            raise ValueError("DHCP IPv4 forbids an address and requires DHCP policy")
+            raise ValueError("DHCP IPv4 forbids addresses and requires DHCP policy")
         if self.mode is IPv4AddressMode.DISABLED and (
-            self.address is not None or self.dhcp is not None
+            bool(self.addresses) or self.dhcp is not None
         ):
-            raise ValueError("disabled IPv4 forbids address and DHCP policy")
+            raise ValueError("disabled IPv4 forbids addresses and DHCP policy")
 
 
 @dataclass(frozen=True)
 class IPv6Settings:
     mode: IPv6AddressMode
-    address: IPv6Interface | None = None
+    addresses: tuple[IPv6Interface, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, IPv6AddressMode):
             raise TypeError("IPv6 mode must be IPv6AddressMode")
-        if self.address is not None and not isinstance(self.address, IPv6Interface):
-            raise TypeError("IPv6 address must be IPv6Interface")
-        if (self.mode is IPv6AddressMode.STATIC) != (self.address is not None):
-            raise ValueError("static IPv6 requires an address; other modes forbid it")
+        if not isinstance(self.addresses, tuple) or not all(
+            isinstance(address, IPv6Interface) for address in self.addresses
+        ):
+            raise TypeError("IPv6 addresses must be a tuple of IPv6Interface values")
+        if len({address.ip for address in self.addresses}) != len(self.addresses):
+            raise ValueError("duplicate static IPv6 address")
+        if (self.mode is IPv6AddressMode.STATIC) != (bool(self.addresses)):
+            raise ValueError("static IPv6 requires addresses; other modes forbid it")
 
 
 @dataclass(frozen=True)

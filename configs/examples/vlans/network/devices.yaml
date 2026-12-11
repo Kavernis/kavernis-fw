@@ -7,9 +7,11 @@ devices:
   - id: lan-nic
     type: physical
     name: enp2s0
+    mtu: 9000
   - id: users-vlan
     type: vlan
     name: vlan10
+    mtu: 1500
     vlan:
       parent: lan-nic
       tag: 10

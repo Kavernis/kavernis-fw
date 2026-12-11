@@ -44,6 +44,9 @@ class RuntimeLink:
     bridge_forward_delay: float | None = None  # Seconds per STP stage
     bridge_port_state: str | None = None
     ifindex: int | None = None  # Kernel object identity while the link exists
+    mtu: int | None = None
+    min_mtu: int | None = None
+    max_mtu: int | None = None
 
 
 @dataclass(frozen=True)
@@ -196,6 +199,9 @@ def parse_snapshot(
                 dynamic_addresses=dynamic.get(item["ifindex"], frozenset()),
                 configured_static_addresses=_configured_static_addresses(network),
                 ifindex=item["ifindex"],
+                mtu=item.get("mtu"),
+                min_mtu=item.get("min_mtu"),
+                max_mtu=item.get("max_mtu"),
             )
         )
     routes = frozenset(
@@ -294,10 +300,10 @@ def _static_route(family: int, route: Any) -> RuntimeRoute | None:
 def static_addresses(model: NetworkModel) -> frozenset[tuple[str, str]]:
     names = {d.id: d.name for d in model.devices}
     return frozenset(
-        (names[i.device], str(family.address))
+        (names[i.device], str(address))
         for i in model.interfaces
         for family in (i.addressing.ipv4, i.addressing.ipv6)
-        if family.address is not None
+        for address in family.addresses
     )
 
 
@@ -324,8 +330,8 @@ def effective_onlink(interface: Any, gateway: Any) -> bool:
         gateway.address is not None
         and gateway.address.version == 6
         and gateway.address.is_link_local
-        and interface.addressing.ipv4.address is None
-        and interface.addressing.ipv6.address is None
+        and not interface.addressing.ipv4.addresses
+        and not interface.addressing.ipv6.addresses
     )
 
 
@@ -407,6 +413,11 @@ def convergence_issues(
         link = links.get(device.name)
         if link is None:
             continue
+        if device.mtu is not None and link.mtu != device.mtu:
+            observed = link.mtu if link.mtu is not None else "unknown"
+            issues.append(
+                f"device {device.name}: expected MTU {device.mtu}, observed {observed}"
+            )
         expected = str(directory / f"10-kavernis-{device.id}.network")
         if link.network_file != expected:
             issues.append(

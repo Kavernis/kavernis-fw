@@ -12,6 +12,7 @@ def test_network_template_renders_resolved_context() -> None:
         "network/network.j2",
         {
             "device": "eth1",
+            "mtu": None,
             "addresses": ("192.0.2.1/24",),
             "dhcp": None,
             "dhcp_v4": None,
@@ -24,7 +25,8 @@ def test_network_template_renders_resolved_context() -> None:
     )
 
     assert content == (
-        "[Match]\nName=eth1\n\n[Network]\nAddress=192.0.2.1/24\nIPv6AcceptRA=no\n"
+        "[Match]\nName=eth1\n\n[Network]\nKeepConfiguration=yes\n"
+        "Address=192.0.2.1/24\nIPv6AcceptRA=no\n"
     )
 
 

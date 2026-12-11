@@ -31,14 +31,14 @@ def test_strict_version(model, version):
     "families",
     [
         {"ipv4": {"mode": "static"}},
-        {"ipv4": {"mode": "dhcp", "address": "192.0.2.1/24"}},
-        {"ipv4": {"mode": "disabled", "address": "192.0.2.1/24"}},
-        {"ipv4": {"mode": "static", "address": "2001:db8::1/64"}},
+        {"ipv4": {"mode": "dhcp", "addresses": ["192.0.2.1/24"]}},
+        {"ipv4": {"mode": "disabled", "addresses": ["192.0.2.1/24"]}},
+        {"ipv4": {"mode": "static", "addresses": ["2001:db8::1/64"]}},
         {"ipv6": {"mode": "static"}},
-        {"ipv6": {"mode": "static", "address": "192.0.2.1/24"}},
-        {"ipv6": {"mode": "slaac", "address": "2001:db8::1/64"}},
-        {"ipv6": {"mode": "dhcp6", "address": "2001:db8::1/64"}},
-        {"ipv6": {"mode": "disabled", "address": "2001:db8::1/64"}},
+        {"ipv6": {"mode": "static", "addresses": ["192.0.2.1/24"]}},
+        {"ipv6": {"mode": "slaac", "addresses": ["2001:db8::1/64"]}},
+        {"ipv6": {"mode": "dhcp6", "addresses": ["2001:db8::1/64"]}},
+        {"ipv6": {"mode": "disabled", "addresses": ["2001:db8::1/64"]}},
         {"ipv4": {"mode": "dhcp6"}},
         {"ipv6": {"mode": "dhcp"}},
         {"ipv4": {"mode": "dhcp", "unknown": True}},
@@ -96,7 +96,7 @@ def test_invalid_dhcp_metric(metric):
 def test_dhcp_policy_requires_dhcp_mode(mode):
     config = {"mode": mode, "dhcp": {"use_dns": False}}
     if mode == "static":
-        config["address"] = "192.0.2.1/24"
+        config["addresses"] = ["192.0.2.1/24"]
     with pytest.raises(ValidationError, match="dhcp"):
         parse(ipv4=config)
 
@@ -177,3 +177,48 @@ def test_yaml_merge_does_not_hide_duplicate_explicit_keys():
     )
     with pytest.raises(ConfigurationError, match=r"(?s)interfaces.yaml.*line 13"):
         parse_document(contents, LogicalInterfacesConfig, "interfaces.yaml")
+
+
+@pytest.mark.parametrize(
+    "family,addresses",
+    [
+        ("ipv4", []),
+        ("ipv6", []),
+        ("ipv4", ["192.0.2.1/24", "192.0.2.1/25"]),
+        ("ipv6", ["2001:db8::1/64", "2001:0db8::1/64"]),
+        ("ipv4", ["192.0.2.1/33"]),
+        ("ipv4", ["192.0.2.1/255.255.255.0"]),
+        ("ipv6", ["2001:db8::1/129"]),
+        ("ipv6", ["fe80::1%eth0/64"]),
+        ("ipv6", ["2001:db8::1"]),
+        ("ipv4", ["192.0.2.1"]),
+        ("ipv4", [True]),
+        ("ipv6", None),
+        ("ipv4", "192.0.2.1/24"),
+    ],
+)
+def test_invalid_static_address_lists(family, addresses):
+    with pytest.raises(ValidationError, match=r"addresses"):
+        parse(**{family: {"mode": "static", "addresses": addresses}})
+
+
+@pytest.mark.parametrize(
+    "family,address", [("ipv4", "192.0.2.1/24"), ("ipv6", "2001:db8::1/64")]
+)
+def test_legacy_scalar_interface_address_is_rejected(family, address):
+    with pytest.raises(
+        ValidationError, match=rf"{family}\.address\b.*\n.*Extra inputs"
+    ):
+        parse(**{family: {"mode": "static", "address": address}})
+
+
+@pytest.mark.parametrize(
+    "family,mode",
+    [("ipv4", "dhcp"), ("ipv4", "disabled"), ("ipv6", "dhcp6"), ("ipv6", "slaac")],
+)
+@pytest.mark.parametrize("value", [[], None])
+def test_dynamic_and_disabled_modes_reject_explicit_empty_addresses(
+    family, mode, value
+):
+    with pytest.raises(ValidationError, match=r"addresses"):
+        parse(**{family: {"mode": mode, "addresses": value}})

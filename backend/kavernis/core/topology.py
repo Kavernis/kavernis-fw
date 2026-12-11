@@ -4,7 +4,12 @@ from dataclasses import replace
 from graphlib import CycleError, TopologicalSorter
 from ipaddress import IPv4Address, IPv4Network, IPv6Address
 
-from kavernis.models.device import BridgeSettings, PhysicalSettings, VLANSettings
+from kavernis.models.device import (
+    MIN_IPV6_MTU,
+    BridgeSettings,
+    PhysicalSettings,
+    VLANSettings,
+)
 from kavernis.models.interface import IPv4AddressMode, IPv6AddressMode
 from kavernis.models.network import NetworkModel
 
@@ -59,6 +64,16 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
         if isinstance(settings, VLANSettings):
             if not isinstance(devices[settings.parent].settings, PhysicalSettings):
                 raise ValueError(f"device {device.id}: VLAN parent must be physical")
+            parent_mtu = devices[settings.parent].mtu
+            if (
+                device.mtu is not None
+                and parent_mtu is not None
+                and device.mtu > parent_mtu
+            ):
+                raise ValueError(
+                    f"VLAN {device.id}: MTU {device.mtu} exceeds "
+                    f"parent {settings.parent} MTU {parent_mtu}"
+                )
             pair = (settings.parent, settings.tag)
             if pair in pairs:
                 raise ValueError(f"device {device.id}: duplicate VLAN parent/tag")
@@ -91,6 +106,16 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
             raise ValueError(
                 f"interface {interface.id}: bridge member cannot have an L3 assignment"
             )
+        if interface.addressing.ipv6.mode is not IPv6AddressMode.DISABLED:
+            device = devices[interface.device]
+            mtu = device.mtu
+            if mtu is None and isinstance(device.settings, VLANSettings):
+                mtu = devices[device.settings.parent].mtu
+            if mtu is not None and mtu < MIN_IPV6_MTU:
+                raise ValueError(
+                    f"interface {interface.id}: IPv6 requires an MTU "
+                    f"of at least {MIN_IPV6_MTU}"
+                )
     _validate_routing(model)
     return replace(
         model,
@@ -127,31 +152,38 @@ def _validate_routing(model: NetworkModel) -> None:
                 f"gateway {gateway.id}: interface address family is disabled"
             )
         address = gateway.address
-        if address.is_unspecified or address.is_multicast or (
-            isinstance(address, IPv4Address)
-            and address == IPv4Address("255.255.255.255")
+        if (
+            address.is_unspecified
+            or address.is_multicast
+            or (
+                isinstance(address, IPv4Address)
+                and address == IPv4Address("255.255.255.255")
+            )
         ):
             raise ValueError(f"gateway {gateway.id}: invalid next-hop address")
-        if family.address is not None and address == family.address.ip:
+        if any(address == local.ip for local in family.addresses):
             raise ValueError(
                 f"gateway {gateway.id}: gateway cannot be interface address"
             )
         if isinstance(address, IPv6Address) and address.is_link_local:
-            # IPv6 link-local scope is inherently tied to this interface. The
-            # generated [Route] already binds to the interface's .network file.
+            # The generated [Route] already binds the link-local scope.
             continue
-        if isinstance(address, IPv4Address) and family.address is not None:
-            subnet = family.address.network
-            # RFC 3021 makes both /31 addresses usable point-to-point endpoints;
-            # a /32 has no distinct subnet or broadcast address to exclude.
-            if subnet.prefixlen <= 30 and address in (
-                subnet.network_address,
-                subnet.broadcast_address,
-            ):
-                raise ValueError(f"gateway {gateway.id}: invalid IPv4 subnet next hop")
-        if not gateway.onlink and (
-            family.address is None or address not in family.address.network
+        subnets = tuple(
+            local.network for local in family.addresses if address in local.network
+        )
+        if (
+            isinstance(address, IPv4Address)
+            and subnets
+            and all(
+                subnet.prefixlen <= 30
+                and address in (subnet.network_address, subnet.broadcast_address)
+                for subnet in subnets
+            )
         ):
+            # /31 peers are usable (RFC 3021). In overlapping subnets, a
+            # usable endpoint in any one subnet suffices.
+            raise ValueError(f"gateway {gateway.id}: invalid IPv4 subnet next hop")
+        if not gateway.onlink and not subnets:
             raise ValueError(
                 f"gateway {gateway.id}: address is not in a static subnet "
                 f"on interface {interface.id}; set onlink: true to explicitly allow it"

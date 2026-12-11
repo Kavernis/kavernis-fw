@@ -45,8 +45,8 @@ def topology():
             [
                 interface(
                     device="br",
-                    ipv4={"mode": "static", "address": "192.0.2.1/24"},
-                    ipv6={"mode": "static", "address": "2001:db8::1/64"},
+                    ipv4={"mode": "static", "addresses": ["192.0.2.1/24"]},
+                    ipv6={"mode": "static", "addresses": ["2001:db8::1/64"]},
                 )
             ],
             [{"id": "gw", "interface": "lan", "address": "192.0.2.2"}],
@@ -455,7 +455,7 @@ def test_retired_static_address_can_be_reacquired_dynamically():
     before = resolved_model(
         desired(
             [physical()],
-            [interface(ipv4={"mode": "static", "address": "192.0.2.1/24"})],
+            [interface(ipv4={"mode": "static", "addresses": ["192.0.2.1/24"]})],
         )
     )
     after = resolved_model(desired([physical()], [interface(ipv4={"mode": "dhcp"})]))
@@ -583,3 +583,39 @@ def test_stp_wait_finishes_when_the_verified_static_state_arrives(setup_state):
         sleep=lambda t: now.__setitem__(0, now[0] + t),
     )
     assert now[0] == 31
+
+
+def test_all_address_prefixes_are_verified_and_only_managed_static_values_retire():
+    def model(*addresses):
+        return resolved_model(
+            desired(
+                [physical()],
+                [interface(ipv4={"mode": "static", "addresses": addresses})],
+            )
+        )
+
+    previous = model("192.0.2.1/24", "192.0.2.2/24")
+    candidate = model("192.0.2.1/25", "192.0.2.4/25")
+    old_prefix = "192.0.2.1/24"
+    dynamic = frozenset({"192.0.2.2/24"})
+    foreign = frozenset({"192.0.2.7/25"})
+    configured = frozenset({"192.0.2.1/25", "192.0.2.4/25"})
+    link = RuntimeLink(
+        "eth0",
+        addresses=dynamic | foreign | {old_prefix, "192.0.2.1/25"},
+        dynamic_addresses=dynamic,
+        configured_static_addresses=configured,
+        network_file=str(DIRECTORY / "10-kavernis-nic.network"),
+        setup_state="configured",
+    )
+    issues = convergence_issues(
+        candidate, NetworkRuntimeSnapshot((link,)), DIRECTORY, previous
+    )
+    assert issues == [
+        "device eth0: missing static address 192.0.2.4/25",
+        "device eth0: retired static address remains: 192.0.2.1/24",
+    ]
+    link = replace(link, addresses=configured | dynamic | foreign)
+    assert not convergence_issues(
+        candidate, NetworkRuntimeSnapshot((link,)), DIRECTORY, previous
+    )

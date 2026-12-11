@@ -24,7 +24,7 @@ def test_domain_objects_are_separate_and_deeply_immutable():
         (resolved, "devices", ()),
         (resolved.devices[0], "name", "eth2"),
         (resolved.interfaces[0], "device", "other"),
-        (resolved.interfaces[0].addressing.ipv4, "address", "192.0.2.1/24"),
+        (resolved.interfaces[0].addressing.ipv4, "addresses", ()),
         (resolved.routing, "routes", ()),
     ]:
         with pytest.raises(FrozenInstanceError):
@@ -39,7 +39,7 @@ def test_unassigned_devices_have_no_dynamic_addressing_or_netdev():
         "10-kavernis-other.network",
     }
     assert candidate.files["10-kavernis-nic.network"] == (
-        "[Match]\nName=eth0\n\n[Network]\nIPv6AcceptRA=no\n"
+        "[Match]\nName=eth0\n\n[Network]\nKeepConfiguration=yes\nIPv6AcceptRA=no\n"
         "DHCP=no\nLinkLocalAddressing=no\n"
     )
 
@@ -104,7 +104,6 @@ def test_domain_callers_also_receive_duplicate_validation():
         ("name", "eth0\nDHCP=yes"),
         ("name", "eth*"),
         ("ipv4", {"mode": "dhcp"}),
-        ("mtu", 9000),
     ],
 )
 def test_invalid_device_fields(field, value):

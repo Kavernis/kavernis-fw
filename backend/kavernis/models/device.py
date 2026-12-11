@@ -3,6 +3,13 @@
 from dataclasses import dataclass
 from enum import Enum
 
+# Linux Ethernet minimum and signed net_device MTU limit. Individual drivers
+# and virtual device types may expose narrower limits.
+MIN_MTU = 68
+MAX_MTU = 2**31 - 1
+MAX_BRIDGE_MTU = 65535
+MIN_IPV6_MTU = 1280
+
 
 class DeviceKind(Enum):
     PHYSICAL = "physical"
@@ -35,6 +42,16 @@ class NetworkDevice:
     id: str
     name: str
     settings: DeviceSettings
+    mtu: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.mtu is None:
+            return
+        maximum = MAX_BRIDGE_MTU if self.kind is DeviceKind.BRIDGE else MAX_MTU
+        if type(self.mtu) is not int or not MIN_MTU <= self.mtu <= maximum:
+            raise ValueError(
+                f"device {self.id}: MTU must be an integer {MIN_MTU}–{maximum}"
+            )
 
     @property
     def kind(self) -> DeviceKind:

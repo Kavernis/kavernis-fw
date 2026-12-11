@@ -87,8 +87,8 @@ def vm_network(tmp_path, request):
                 "id": "test-lan",
                 "name": "Test LAN",
                 "device": "test-bridge",
-                "ipv4": {"mode": "static", "address": "192.0.2.1/24"},
-                "ipv6": {"mode": "static", "address": "2001:db8::1/64"},
+                "ipv4": {"mode": "static", "addresses": ["192.0.2.1/24"]},
+                "ipv6": {"mode": "static", "addresses": ["2001:db8::1/64"]},
             },
         ],
     }
@@ -203,7 +203,7 @@ def test_static_update_and_rollback(vm_network, monkeypatch, capsys):
     native = state.paths.networkd_path / "10-kavernis-test-bridge.network"
     previous_artifact = native.read_bytes()
     interfaces = yaml.safe_load(state.paths.interfaces_path.read_text())
-    interfaces["interfaces"][0]["ipv4"]["address"] = "192.0.3.1/24"
+    interfaces["interfaces"][0]["ipv4"]["addresses"] = ["192.0.3.1/24"]
     state.paths.interfaces_path.write_text(yaml.safe_dump(interfaces))
     monkeypatch.setattr(cli, "_state_service", lambda: state)
 
@@ -720,3 +720,174 @@ def test_combined_vlan_stp_and_membership_recovery(vm_network, monkeypatch):
     assert links["kv-test-d"].master is None
     assert {name: ifindex(name) for name in indices} == indices
     assert state.store.get_domain_state("network") == previous
+
+
+def test_multi_address_reload_retires_only_managed_addresses(
+    vm_network, monkeypatch, capsys
+):
+    state = vm_network
+    name = "kv-test-br"
+    first = state.store.get_domain_state("network")
+    document = yaml.safe_load(state.paths.interfaces_path.read_text())
+    interface = document["interfaces"][0]
+    interface["ipv4"]["addresses"] += ["192.0.2.2/24", "10.10.0.1/16"]
+    interface["ipv6"]["addresses"] += ["2001:db8::2/64", "2001:db8:10::1/64"]
+    state.paths.interfaces_path.write_text(yaml.safe_dump(document))
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+    native = state.paths.networkd_path / "10-kavernis-test-bridge.network"
+    previous_artifact = native.read_bytes()
+
+    assert cli.main(["apply", "network"]) == 1
+    assert "+Address=192.0.2.2/24" in capsys.readouterr().err
+    assert native.read_bytes() == previous_artifact
+    assert state.store.get_domain_state("network") == first
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    before = state.store.get_domain_state("network")
+    expected = frozenset(
+        interface["ipv4"]["addresses"] + interface["ipv6"]["addresses"]
+    )
+    assert expected <= observed_links(state)[name].addresses
+
+    foreign = {"192.0.2.77/24", "2001:db8:99::42/64"}
+    command("ip", "-4", "address", "add", "192.0.2.77/24", "dev", name)
+    command("ip", "-6", "address", "add", "2001:db8:99::42/64", "dev", name, "nodad")
+    interface["ipv4"]["addresses"] = ["192.0.2.1/25", "10.10.0.1/16"]
+    interface["ipv6"]["addresses"] = ["2001:db8:10::1/64", "2001:db8:42::1/64"]
+    state.paths.interfaces_path.write_text(yaml.safe_dump(document))
+    routing = {
+        "version": 2,
+        "gateways": [
+            {"id": "router4", "interface": "test-lan", "address": "10.10.0.2"},
+            {"id": "router6", "interface": "test-lan", "address": "2001:db8:42::2"},
+        ],
+        "routes": [
+            {"id": "route4", "network": "203.0.113.0/24", "gateway": "router4"},
+            {"id": "route6", "network": "2001:db8:43::/64", "gateway": "router6"},
+        ],
+    }
+    state.paths.routing_path.write_text(yaml.safe_dump(routing))
+    assert cli.main(["apply", "network"]) == 1
+    assert "-Address=192.0.2.2/24" in capsys.readouterr().err
+    assert state.store.get_domain_state("network") == before
+
+    target = set(interface["ipv4"]["addresses"] + interface["ipv6"]["addresses"])
+    fail_after_activation(
+        monkeypatch, state, lambda links: target <= links[name].addresses
+    )
+    with pytest.raises(RuntimeError, match="injected failure") as error:
+        state.apply(confirmed=True)
+    assert "runtime restoration verified" in recovery_report(error)
+    assert state.store.get_domain_state("network") == before
+    assert expected | foreign <= observed_links(state)[name].addresses
+
+    monkeypatch.undo()
+    state.apply(confirmed=True)
+    addresses = observed_links(state)[name].addresses
+    assert target | foreign <= addresses
+    assert (expected - target).isdisjoint(addresses)
+    assert "via 10.10.0.2" in command("ip", "route", "get", "203.0.113.2").stdout
+    assert (
+        "via 2001:db8:42::2"
+        in command("ip", "-6", "route", "get", "2001:db8:43::2").stdout
+    )
+
+
+def test_device_mtu_edit_and_release_in_place(vm_network, monkeypatch, capsys):
+    state = vm_network
+    monkeypatch.setattr(cli, "_state_service", lambda: state)
+    devices = devices_by_id(state)
+    targets = {"test-nic": 9000, "test-vlan": 8000, "test-bridge": 7000}
+    names = {key: devices[key]["name"] for key in targets}
+    indexes = {name: ifindex(name) for name in names.values()}
+
+    def assert_active(values):
+        links = observed_links(state)
+        assert {key: links[name].mtu for key, name in names.items()} == values
+        assert {name: ifindex(name) for name in names.values()} == indexes
+
+    for key, value in targets.items():
+        devices[key]["mtu"] = value
+    write_devices(state, devices)
+    assert cli.main(["apply", "network"]) == 1
+    assert "unspecified -> 9000" in capsys.readouterr().err
+    assert_active(dict.fromkeys(targets, 1500))
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    assert_active(targets)
+    explicit = state.store.get_domain_state("network").revision
+
+    lower = {"test-nic": 4200, "test-vlan": 3500, "test-bridge": 2500}
+    for key, value in lower.items():
+        devices[key]["mtu"] = value
+    write_devices(state, devices)
+    state.apply(confirmed=True)
+    assert_active(lower)
+
+    for key in targets:
+        del devices[key]["mtu"]
+    write_devices(state, devices)
+    before = state.store.get_domain_state("network")
+    assert cli.main(["plan", "network"]) == 0
+    assert "4200 -> unspecified" in capsys.readouterr().err
+    assert cli.main(["apply", "network"]) == 1
+    assert "until reinitialization or reboot" in capsys.readouterr().err
+    assert state.store.get_domain_state("network") == before
+    assert cli.main(["apply", "network", "--confirm"]) == 0
+    assert "until reinitialization or reboot" in capsys.readouterr().err
+    assert_active(lower)
+    for key in targets:
+        artifact = state.paths.networkd_path / f"10-kavernis-{key}.network"
+        assert "MTUBytes=" not in artifact.read_text()
+
+    assert cli.main(["rollback", "network", explicit]) == 1
+    assert_active(lower)
+    assert cli.main(["rollback", "network", explicit, "--confirm"]) == 0
+    assert_active(targets)
+
+
+def test_failed_native_vlan_mtu_recovers_explicit_target(vm_network):
+    state = vm_network
+    devices = devices_by_id(state)
+    devices["test-vlan"]["mtu"] = 1400
+    write_devices(state, devices)
+    state.apply(confirmed=True)
+    before = state.store.get_domain_state("network")
+    previous_index = ifindex("kv-test-vlan")
+    artifact = state.paths.networkd_path / "10-kavernis-test-vlan.network"
+    previous_artifact = artifact.read_bytes()
+
+    # With no MTU declared on the parent, the kernel checks this attempt
+    # against the live parent MTU of 1500.
+    devices["test-vlan"]["mtu"] = 1900
+    write_devices(state, devices)
+    state.verification_timeout = 3.0
+    with pytest.raises(RuntimeVerificationError, match="expected MTU 1900") as error:
+        state.apply(confirmed=True)
+    assert "runtime restoration verified" in recovery_report(error)
+    assert state.store.get_domain_state("network") == before
+    assert artifact.read_bytes() == previous_artifact
+    assert observed_links(state)["kv-test-vlan"].mtu == 1400
+    assert ifindex("kv-test-vlan") == previous_index
+
+
+def test_mtu_with_vlan_replacement_and_bridge_membership(vm_network):
+    state = vm_network
+    devices = devices_by_id(state)
+    devices["test-nic"]["mtu"] = 9000
+    devices["test-vlan"]["mtu"] = 8000
+    devices["test-vlan"]["vlan"]["tag"] = 42
+    devices["test-bridge"]["mtu"] = 7000
+    devices["test-bridge"]["bridge"]["members"].append("test-nic-three")
+    devices["test-nic-three"]["mtu"] = 7500
+    write_devices(state, devices)
+    parent_index = ifindex("kv-test-a")
+    bridge_index = ifindex("kv-test-br")
+    state.apply(confirmed=True)
+    links = observed_links(state)
+    assert links["kv-test-a"].mtu == 9000
+    assert links["kv-test-a"].ifindex == parent_index
+    assert links["kv-test-vlan"].mtu == 8000
+    assert links["kv-test-vlan"].vlan_id == 42
+    assert links["kv-test-vlan"].master == "kv-test-br"
+    assert links["kv-test-d"].master == "kv-test-br"
+    assert links["kv-test-br"].mtu == 7000
+    assert links["kv-test-br"].ifindex == bridge_index
