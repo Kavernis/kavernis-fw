@@ -123,7 +123,8 @@ systemctl is-active --quiet systemd-networkd.service || die "systemd-networkd is
 networkctl list
 ip -j addr
 ip -j route
-networkctl status "$management_interface" | grep -q '/etc/systemd/network/10-kavernis-management.network' \
+networkctl status "$management_interface" |
+    grep -F '/etc/systemd/network/10-kavernis-management.network' >/dev/null \
     || die "management interface is not controlled by Kavernis networkd configuration"
 systemctl is-active NetworkManager.service >/dev/null 2>&1 && die "NetworkManager is still active"
 systemctl is-active networking.service >/dev/null 2>&1 && die "ifupdown networking service is still active"
@@ -155,6 +156,9 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/libexec/kavernis-verify-networkd-golden-image
+
+[Install]
+WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
 systemctl enable kavernis-golden-network-verify.service

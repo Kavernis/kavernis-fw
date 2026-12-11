@@ -65,8 +65,11 @@ format but cannot establish that a user chose an appropriate base image.
 ## Prepare the Debian 13 golden image
 
 Create a disposable Debian 13 cloud/golden-image build VM on an isolated libvirt
-network. Boot it once with a temporary management path. Inside **that build VM
-only**, identify its management device and run:
+network. Boot it once with a temporary management path. If your cloud image
+uses Netplan, archive its cloud-init Netplan definition and regenerate Netplan
+output inside the build VM so that a generated file cannot take precedence
+over the management policy. Inside **that build VM only**, identify its
+management device and run:
 
 ```bash
 sudo ./scripts/prepare-debian13-network-test-image.sh \
