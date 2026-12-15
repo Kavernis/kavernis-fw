@@ -228,6 +228,11 @@ forwarding, renewal, renumbering, expiry, service restart and rollback.
 Commercial ISP behavior requires separate physical testing. These native
 tests use the existing VM guard and stay outside GitHub-hosted CI.
 
+The first complete PD campaign ran 29 tests on Debian 13 with systemd
+257.13 and kernel 6.12.121 on 2026-12-15. It passed both PD cases and
+the existing network tests. A full host reboot and physical ISP tests
+were outside that campaign.
+
 ## CI use and limitations
 
 This is suitable for a self-hosted CI runner with KVM/libvirt access: prebuild

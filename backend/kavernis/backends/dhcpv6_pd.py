@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import stat
 import subprocess
 import tempfile
@@ -334,17 +335,26 @@ class NativePrefixDelegation:
         self.systemctl("start", SERVICE)
         cutoff = time.monotonic() + min(self.timeout, 5)
         while time.monotonic() < cutoff:
-            # The daemon creates the private socket after parsing its config.
-            if (pd_runtime.RUNTIME / "client/sock").is_socket():
-                if (
-                    self.systemctl("is-active", SERVICE, check=False).stdout.strip()
-                    == "active"
-                ):
-                    if RA_UNIT in artifacts:
-                        self.systemctl("start", RA_SERVICE)
-                    return
+            if _client_ready() and (
+                self.systemctl("is-active", SERVICE, check=False).stdout.strip()
+                == "active"
+            ):
+                if RA_UNIT in artifacts:
+                    self.systemctl("start", RA_SERVICE)
+                return
             time.sleep(0.1)
         raise PrefixDelegationError("dhcpcd did not start its dedicated DHCPv6 client")
+
+
+def _client_ready() -> bool:
+    # A preserved socket path alone can survive a daemon crash.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(0.1)
+        try:
+            client.connect(str(pd_runtime.RUNTIME / "client/sock"))
+        except OSError:
+            return False
+    return True
 
 
 @dataclass(frozen=True)

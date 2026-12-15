@@ -223,7 +223,9 @@ set -e
 capture_network_json "$output_dir/network-after.json" || collection_status=$?
 journalctl -u systemd-networkd.service --since "$started_at" --no-pager \
     >"$output_dir/networkd-journal.log" 2>&1 || collection_status=$?
-journalctl -u kavernis-dhcpv6-pd.service -u kavernis-dhcpv6-pd-ra.service     --since "$started_at" --no-pager >"$output_dir/dhcpv6-pd-journal.log" 2>&1     || collection_status=$?
+journalctl -u kavernis-dhcpv6-pd.service -u kavernis-dhcpv6-pd-ra.service \
+    --since "$started_at" --no-pager >"$output_dir/dhcpv6-pd-journal.log" 2>&1 \
+    || collection_status=$?
 
 result=success
 if ((pytest_status != 0)); then
