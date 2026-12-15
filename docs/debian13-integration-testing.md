@@ -41,6 +41,9 @@ Results are observations of specific campaigns, not guarantees.
 | --- | --- | --- |
 | Before the link-identity and transaction-ownership hardening | Debian 13 (Trixie), systemd-networkd 257, disposable VM | 13 of 13 passed: 7 normal lifecycle, 3 structural recovery, 3 transactional recovery |
 | `b6fac1d`, including link-identity hardening, multiple addresses and configurable MTU | Debian 13, systemd-networkd 257.13, Linux 6.12.121, disposable libvirt VM | 27 passed, 0 skipped |
+| `f89e007`, first expanded PD campaign | Debian 13, systemd-networkd 257.13, Linux 6.12.121, dhcpcd 10.1.0, radvd 2.20 | 47 passed, 3 fixture failures, 2 reboot phases deferred |
+| `53afb53`, expanded standard campaign after fixture fixes | Same Debian 13 platform, fresh disposable libvirt overlay | 50 passed, 2 reboot phases deferred |
+| `f64d8d8`, DHCPv6-PD reboot scenario | Same Debian 13 platform, real reboot of a disposable libvirt guest | Both phases passed |
 
 Record a new row only from a campaign's own report directory, with the tested
 revision from `reports/metadata.json`. The cases and what each one exercises
@@ -245,9 +248,9 @@ The campaign covers:
 | Invariants | renewals, flaps and restarts never change the desired YAML, Git history or the applied receipts; IPv4 on the WAN keeps working |
 
 A full reboot cannot happen inside one pytest run. `test_pd_reboot_vm.py` is a
-two-phase scenario that you run by hand inside the disposable guest; it checks the
-persistent golden-image sentinel instead of the per-run marker, which lives in
-`/run`:
+two-phase scenario you run from a source checkout on persistent storage in
+the disposable guest. It uses the persistent golden-image sentinel across
+the reboot. The standard runner’s marker lives in `/run`.
 
 ```bash
 sudo env KAVERNIS_PD_REBOOT_PHASE=prepare KAVERNIS_DISPOSABLE_NETWORKD_VM=1 \
@@ -269,16 +272,12 @@ The pure parts of these fixtures (what the fake ISP encodes, what the capture
 decodes) are unit tested offline in `tests/unit/test_vm_helpers.py`, so a wrong
 encoding cannot make a native test pass for the wrong reason.
 
-**Status of this campaign.** The cases above are written and collected (50 tests,
-skipped outside the guest). They have **not been executed in a VM** since the
-reconciler, the unit hardening and the new scenarios were written: the
-development environment had neither KVM nor an IPv6-capable kernel. An earlier
-revision of the campaign ran 29 tests on Debian 13 (systemd 257.13, kernel
-6.12.121, 2026-12-15) and passed both original PD cases and the existing network
-tests; a full host reboot and physical ISP tests were outside it, and its reports
-are not versioned. Treat every new case as unproven until a report directory
-produced by the harness says otherwise, and record a new row in the table above
-only from that report.
+The expanded campaign ran on 2026-12-15. The standard run at `53afb53`
+passed all 50 cases in one boot. Separate invocations at `f64d8d8` passed
+both reboot phases and verified the boot ID changed. The revisions use
+the same native test fixtures and application code. The run exercises a
+controlled ISP responder in the guest. Commercial ISP interoperability
+requires a physical test.
 
 ## CI use and limitations
 
