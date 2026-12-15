@@ -1,4 +1,25 @@
-"""Controlled DHCPv6-PD responder for the isolated Debian VM fixture."""
+"""Controlled DHCPv6-PD responder for the isolated Debian VM fixture.
+
+The control file (JSON, replaced atomically by the test) decides every answer:
+
+``"<iaid>": ["<prefix>", ...]``   prefixes granted to that IA_PD; none refuses
+                                    it with status NoPrefixAvail
+``"lifetime": N``                  valid lifetime in seconds (default 24)
+``"address": "<ip>"``              IA_NA address granted to a client asking for one
+``"alternate": true``              answer with another server DUID
+``"ignore": [type, ...]``          DHCPv6 message types never answered
+``"exclude": {"<iaid>": ["<network>", ...]}``
+                                    add a Prefix Exclude (RFC 6603) for each listed
+                                    prefix of that IA, naming the excluded subnet
+``"invalid": {"<iaid>": ["<prefix>", ...]}``
+                                    add prefixes whose preferred lifetime exceeds
+                                    their valid lifetime
+``"garbage": {"<iaid>": "<hex>"}`` append raw option bytes inside that IA_PD
+``"status": {"<iaid>": code}``     answer that IA_PD with this failure status
+
+Every request is logged with its type, DUID, IA_NA presence and per-IA prefix
+length hints, so a test can assert what the client really sent.
+"""
 
 import errno
 import ipaddress
@@ -18,6 +39,26 @@ def options(contents):
         code, size = struct.unpack_from("!HH", contents)
         yield code, contents[4 : 4 + size]
         contents = contents[4 + size :]
+
+
+def exclude_option(prefix: ipaddress.IPv6Network, excluded: ipaddress.IPv6Network):
+    """OPTION_PD_EXCLUDE as RFC 6603 section 4.2 encodes it."""
+    base = prefix.prefixlen
+    bits = excluded.prefixlen - base
+    size = (bits + 7) // 8
+    shifted = (int(excluded.network_address) << base) & ((1 << 128) - 1)
+    subnet = (shifted >> (128 - 8 * size)).to_bytes(size, "big")
+    return option(67, bytes([excluded.prefixlen]) + subnet)
+
+
+def iaprefix(prefix, preferred, valid, extra=b""):
+    parsed = ipaddress.IPv6Network(prefix)
+    return option(
+        26,
+        struct.pack("!IIB", preferred, valid, parsed.prefixlen)
+        + parsed.network_address.packed
+        + extra,
+    )
 
 
 def serve(device, control, observations):
@@ -56,22 +97,7 @@ def serve(device, control, observations):
                 hints[str(iaid)] = [
                     item[8] for kind, item in options(data[12:]) if kind == 26
                 ]
-                configured = policy.get(str(iaid), [])
-                if not configured:
-                    response += option(
-                        25, data[:4] + bytes(8) + option(13, b"\x00\x06")
-                    )
-                    continue
-                prefixes = b""
-                for prefix in configured:
-                    parsed = ipaddress.IPv6Network(prefix)
-                    valid = policy.get("lifetime", 24)
-                    prefixes += option(
-                        26,
-                        struct.pack("!IIB", valid - 2, valid, parsed.prefixlen)
-                        + parsed.network_address.packed,
-                    )
-                response += option(25, data[:4] + struct.pack("!II", 4, 8) + prefixes)
+                response += _association(policy, str(iaid), data[:4])
         with observations.open("a") as log:
             log.write(json.dumps({"message": message, "hints": hints, **ids}) + "\n")
         if policy and message not in policy.get("ignore", []):
@@ -82,6 +108,30 @@ def serve(device, control, observations):
                 # completes after a carrier cycle. Let the client retransmit.
                 if error.errno not in (errno.EADDRNOTAVAIL, errno.ENETUNREACH):
                     raise
+
+
+def _association(policy, iaid, header):
+    status = policy.get("status", {}).get(iaid)
+    configured = policy.get(iaid, [])
+    if status:
+        return option(25, header + bytes(8) + option(13, struct.pack("!H", status)))
+    if not configured:
+        return option(25, header + bytes(8) + option(13, b"\x00\x06"))
+    valid = policy.get("lifetime", 24)
+    excluded = policy.get("exclude", {}).get(iaid, [])
+    body = b""
+    for prefix in configured:
+        parsed = ipaddress.IPv6Network(prefix)
+        extra = b"".join(
+            exclude_option(parsed, ipaddress.IPv6Network(item))
+            for item in excluded
+            if ipaddress.IPv6Network(item).subnet_of(parsed)
+        )
+        body += iaprefix(prefix, valid - 2, valid, extra)
+    for prefix in policy.get("invalid", {}).get(iaid, []):
+        body += iaprefix(prefix, valid + 10, valid)
+    body += bytes.fromhex(policy.get("garbage", {}).get(iaid, ""))
+    return option(25, header + struct.pack("!II", 4, 8) + body)
 
 
 if __name__ == "__main__":
