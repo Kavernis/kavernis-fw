@@ -21,7 +21,7 @@ Ensure there is no manually started DHCPv6 client on the WAN or RA emitter on
 an advertising LAN. Debian's standard radvd service can be enabled by package
 installation. Its configuration and state are administrator-owned.
 
-Complete examples with `devices.yaml` and `interfaces.yaml`:
+Each example includes complete device and interface YAML.
 
 - [Single /64 to one VLAN](../configs/examples/pd-single-64/network) uses a
   Bbox-style request with DUID-LL, IAID 0, SLA ID 0 and a router address
@@ -39,8 +39,7 @@ list. `prefix_only: true` (the PD default) sends IA_PD without IA_NA.
 `prefix_only: false` adds IA_NA with IAID 0 for WAN address acquisition.
 The protocol has separate IAID namespaces for IA_NA and IA_PD. The WAN
 uses link-local DHCPv6 and can receive its IPv6 default and on-link routes
-from upstream Router Advertisements. Prefix-only WAN connectivity does
-not require a WAN global address.
+from upstream Router Advertisements.
 
 Set downstream IPv6 mode to `delegated`. This declares dynamic ownership
 without configuring static IPv6 addresses. Set `router_advertisements: true`
@@ -54,7 +53,7 @@ Each delegated logical interface must appear exactly once. RA defaults off.
 | `iaid` | Unsigned 32-bit association ID. Within IA_PD it must be unique. At most one association can omit its ID. Kavernis then uses the first four bytes of SHA-256 of the UTF-8 logical WAN ID, interpreted as big-endian. A collision requires an explicit IAID. |
 | `requested_prefix_length` | Optional `/8` through `/64` hint. The server chooses the actual allocation. |
 | `sla_id` | Unsigned 32-bit subnet selector unique within the association. It must fit between the received prefix and bit 64. A `/56` offers SLA IDs 0–255. A `/64` fits only ID 0 and one LAN. |
-| `prefix_length` | Defaults to `64`. Other lengths are rejected. The platform does not yet allocate routed blocks to downstream routers. |
+| `prefix_length` | Defaults to `64`. The current release accepts only on-link `/64` LANs. |
 | `suffix` | Low 64 bits of the router's LAN address. Defaults to 1. Zero selects the low 64 bits of the usable downstream link-local address, matching dhcpcd's non-private SLAAC-derived behavior. |
 
 DUID-UUID uses UUIDv5 with the standard OID namespace and the name
