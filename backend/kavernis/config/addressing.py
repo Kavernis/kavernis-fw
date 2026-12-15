@@ -15,6 +15,8 @@ from pydantic import (
 )
 from pydantic_core import PydanticCustomError
 
+from kavernis.config.prefix_delegation import DuidConfig, PrefixAssociationConfig
+
 
 class IPv4Mode(StrEnum):
     STATIC = "static"
@@ -25,6 +27,7 @@ class IPv4Mode(StrEnum):
 class IPv6Mode(StrEnum):
     STATIC = "static"
     DHCP6 = "dhcp6"
+    DELEGATED = "delegated"
     SLAAC = "slaac"
     DISABLED = "disabled"
 
@@ -152,7 +155,30 @@ class IPv6Config(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         frozen=True,
-        json_schema_extra={"allOf": [STATIC_ADDRESSES_SCHEMA]},
+        json_schema_extra={
+            "allOf": [
+                STATIC_ADDRESSES_SCHEMA,
+                {
+                    "if": {"properties": {"mode": {"const": "dhcp6"}}},
+                    "else": {"not": {"required": ["delegations"]}},
+                },
+                {
+                    "if": {"required": ["delegations"]},
+                    "else": {
+                        "not": {
+                            "anyOf": [
+                                {"required": ["duid"]},
+                                {"required": ["prefix_only"]},
+                            ]
+                        }
+                    },
+                },
+                {
+                    "if": {"properties": {"mode": {"const": "delegated"}}},
+                    "else": {"not": {"required": ["router_advertisements"]}},
+                },
+            ]
+        },
     )
 
     mode: IPv6Mode
@@ -161,6 +187,13 @@ class IPv6Config(BaseModel):
     ] = Field(
         default_factory=tuple, min_length=1, json_schema_extra={"uniqueItems": True}
     )
+
+    delegations: tuple[PrefixAssociationConfig, ...] = Field(
+        default_factory=tuple, min_length=1
+    )
+    duid: DuidConfig = Field(default_factory=DuidConfig)
+    prefix_only: bool = Field(default=True, strict=True)
+    router_advertisements: bool = Field(default=False, strict=True)
 
     @field_validator("addresses")
     @classmethod
@@ -175,4 +208,13 @@ class IPv6Config(BaseModel):
         _validate_static_mode(
             "ipv6", self.mode is IPv6Mode.STATIC, self.model_fields_set
         )
+        if self.delegations and self.mode is not IPv6Mode.DHCP6:
+            raise ValueError("ipv6.delegations requires mode dhcp6")
+        if not self.delegations and {"duid", "prefix_only"} & self.model_fields_set:
+            raise ValueError("ipv6.duid and ipv6.prefix_only require delegations")
+        if (
+            "router_advertisements" in self.model_fields_set
+            and self.mode is not IPv6Mode.DELEGATED
+        ):
+            raise ValueError("ipv6.router_advertisements requires mode delegated")
         return self

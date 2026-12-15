@@ -1,0 +1,16 @@
+# Managed by Kavernis DHCPv6-PD.
+[Unit]
+Description=Kavernis delegated IPv6 router advertisements
+After=kavernis-dhcpv6-pd.service
+PartOf=kavernis-dhcpv6-pd.service
+BindsTo=kavernis-dhcpv6-pd.service
+
+[Service]
+Type=exec
+Environment=PYTHONNOUSERSITE=1
+ExecStartPre=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event ra-config
+ExecStart=/usr/sbin/radvd -n -m stderr -C /run/kavernis-pd/radvd.conf -p /run/kavernis-pd/radvd.pid
+ExecReload=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event ra-config
+ExecReload=/usr/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3

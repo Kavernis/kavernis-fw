@@ -1,0 +1,16 @@
+# Managed by Kavernis DHCPv6-PD.
+ipv6only
+noipv6rs
+noup
+noconfigure
+nodhcp6
+nogateway
+allowinterfaces {{ names | join(' ') }}
+script /etc/systemd/kavernis-pd/event
+
+interface {{ wan }}
+  dhcp6
+{% if not prefix_only %}  ia_na 0
+{% endif %}{% for request in requests %}
+  ia_pd {{ request.iaid }}{% if request.hint is not none %}/::/{{ request.hint }}{% endif %} -
+{% endfor -%}

@@ -2,6 +2,7 @@
 
 import argparse
 import difflib
+import json
 import os
 import shlex
 import subprocess
@@ -10,6 +11,13 @@ from collections.abc import Sequence
 from itertools import islice
 from pathlib import Path
 
+from kavernis.backends.dhcpv6_pd import (
+    CONFIG,
+    POLICY,
+    PREFIX,
+    PrefixDelegationError,
+    describe,
+)
 from kavernis.backends.network_runtime import RuntimeVerificationError
 from kavernis.backends.networkd import NetworkdApplyError, NetworkdConfiguration
 from kavernis.config.errors import ConfigurationError
@@ -97,6 +105,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 "Configuration activation and static runtime verified; "
                 "dynamic acquisition and connectivity are not verified."
             )
+            if candidate.pd:
+                print(
+                    "DHCPv6-PD client activated. "
+                    "Use status network for lease and RA state."
+                )
+
         elif parsed.action == "edit":
             changed = service.edit_resource(
                 parsed.resource, _invoke_editor, _retry_invalid_edit
@@ -111,6 +125,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 "Configuration activation and static runtime verified; "
                 "dynamic acquisition and connectivity are not verified."
             )
+            if candidate.pd:
+                print(
+                    "DHCPv6-PD client activated. "
+                    "Use status network for lease and RA state."
+                )
+
         else:
             desired = load_network(service.paths)
             if parsed.action == "plan":
@@ -141,6 +161,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         ConfigurationError,
         HistoryError,
         NetworkdApplyError,
+        PrefixDelegationError,
         StateStoreError,
         RuntimeVerificationError,
         LockUnavailableError,
@@ -188,6 +209,12 @@ def _print_risk_warning(
             f"{before} -> {after}",
             file=sys.stderr,
         )
+    if any(change.filename.startswith(PREFIX) for change in risk.artifacts):
+        print(
+            "  DHCPv6-PD identity, allocation or service changes can interrupt IPv6 "
+            "and cause renumbering.",
+            file=sys.stderr,
+        )
     for change in risk.artifacts:
         if change.before is None:
             print(f"  Add {change.filename}", file=sys.stderr)
@@ -195,6 +222,8 @@ def _print_risk_warning(
             print(f"  Remove {change.filename}", file=sys.stderr)
         else:
             print(f"  Update {change.filename}", file=sys.stderr)
+            if change.filename.startswith(PREFIX) and change.filename != CONFIG:
+                continue
             delta = difflib.unified_diff(
                 change.before.splitlines(), change.after.splitlines(), n=0, lineterm=""
             )
@@ -261,6 +290,15 @@ def _print_candidate(
             print(f"Affected kernel interfaces: {', '.join(affected)}")
             print("Connectivity impact: affected interfaces may interrupt traffic.")
         print()
+    if candidate.pd:
+        print("DHCPv6 Prefix Delegation")
+        for line in describe(json.loads(candidate.pd[POLICY])):
+            print(f"  {line}")
+        print("  Delegated prefixes and lifetimes are learned from the ISP.")
+        print("  Native artifacts " + ", ".join(sorted(candidate.pd)))
+        print()
+        print(f"--- {CONFIG}")
+        print(candidate.pd[CONFIG])
     for index, (filename, content) in enumerate(sorted(candidate.files.items())):
         if index:
             print()
@@ -336,6 +374,21 @@ def _print_status(status: NetworkStatus) -> None:
             print(f"Failure: {outcome.message}")
     for item in status.drift:
         print(f"Drift: {item.kind.value} {item.filename}")
+    print("DHCPv6 Prefix Delegation")
+    if status.delegation is None:
+        print("  Unconfigured in the applied revision")
+        return
+    pd = status.delegation
+    print(f"  WAN {pd.upstream} ({pd.device}), DUID policy {pd.duid}: {pd.state}")
+    print(f"  Router advertisements: {pd.ra}")
+    for association in pd.associations:
+        print(f"  IA_PD {association.iaid}: {association.state}")
+        for prefix in association.prefixes:
+            print(f"    {prefix}")
+        for allocation in association.allocations:
+            print(f"    {allocation}")
+        for error in association.errors:
+            print(f"    {error}")
 
 
 if __name__ == "__main__":  # pragma: no cover

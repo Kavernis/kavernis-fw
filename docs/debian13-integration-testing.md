@@ -210,6 +210,23 @@ no pre-existing fixture links, no existing Kavernis artifacts, and all Python
 dependencies before it creates the marker file. It must not be used to bypass
 the existing test guards.
 
+## DHCPv6-PD campaign
+
+The golden-image preparation installs `dhcpcd-base`, `radvd`, and
+`dnsmasq-base`. Rebuild older images or add those packages to a fresh
+disposable overlay. The PD tests use two guest-local network namespaces for
+the simulated ISP and LAN client and distinct veth and VLAN links. They use
+dnsmasq for DHCPv4, radvd for the fake upstream RA, and a small DHCPv6 responder
+that records requested DUIDs, IAs and prefix hints and lets the tests change
+delegated prefixes and lifetimes. The router runs real networkd, dhcpcd and
+radvd. The management link remains outside the test topology.
+
+The campaign exercises one `/64`, multiple VLANs, multiple prefixes per IA,
+multiple IAs, partial replies, IPv4 DHCP coexistence, client RA/SLAAC and
+forwarding, renewal, renumbering, expiry, service restart and rollback.
+Commercial ISP behavior requires separate physical testing. These native
+tests use the existing VM guard and stay outside GitHub-hosted CI.
+
 ## CI use and limitations
 
 This is suitable for a self-hosted CI runner with KVM/libvirt access: prebuild
@@ -220,7 +237,7 @@ so they should run unit/static checks while a self-hosted Debian 13 runner runs
 this campaign.
 
 The harness does not build an image from scratch, create a libvirt network,
-test DHCP server behavior, or make qemu-guest-agent mandatory. It needs a
+or make qemu-guest-agent mandatory. It needs a
 cloud-init-capable image and DHCP leases visible to libvirt. Native results
 must be reported only after an actual campaign has produced its report
 directory; see [Validation status](#validation-status) for what has been run.

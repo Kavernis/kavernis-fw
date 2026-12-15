@@ -9,6 +9,24 @@ Git history and SQLite receipts independent of command syntax; it is not a
 multi-distribution compatibility layer. Kavernis owns appliance networking, but
 never uses that authority to delete an unowned kernel interface.
 
+## DHCPv6 Prefix Delegation transaction
+
+PD policy, dhcpcd configuration, the lease-event adapter and service units
+are tracked as native artifacts in the same network revision. The backend
+checks package prerequisites, forwarding, service ownership and unit syntax.
+It stops superseded dedicated services before changing networkd ownership,
+verifies the networkd files and links, then installs and starts the dedicated
+DHCPv6 client. The applied receipt follows the bounded client startup check.
+Acquisition takes place asynchronously.
+
+A native or SQLite failure before durable recording triggers recovery of the
+previous service artifacts and topology, followed by restarting the previous
+PD configuration when present. Prefix values can change during reacquisition.
+The same limits on interruption and durable recording apply to both services.
+Changes to the client identity and allocations require `--confirm`. A status
+of awaiting prefix means the client is running without a usable server reply.
+See [DHCPv6 Prefix Delegation](dhcpv6-prefix-delegation.md).
+
 ## Success means verified static activation
 
 The network-domain lock covers planning, preflight, native mutation, runtime

@@ -1,0 +1,24 @@
+# Managed by Kavernis DHCPv6-PD.
+[Unit]
+Description=Kavernis DHCPv6 prefix delegation
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=exec
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event start
+ExecStopPost=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event stop
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+StateDirectory=kavernis-pd/leases-{{ identity_scope }}
+StateDirectoryMode=0700
+RuntimeDirectory=kavernis-pd/client
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+BindPaths=/var/lib/kavernis-pd/leases-{{ identity_scope }}:/var/lib/dhcpcd
+BindPaths=/run/kavernis-pd/client:/run/dhcpcd
+
+[Install]
+WantedBy=multi-user.target

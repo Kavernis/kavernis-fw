@@ -17,6 +17,8 @@ def test_network_template_renders_resolved_context() -> None:
             "dhcp": None,
             "dhcp_v4": None,
             "ipv6_accept_ra": "no",
+            "pd_upstream": False,
+            "pd_link": False,
             "link_local_addressing": None,
             "vlans": (),
             "bridge": None,

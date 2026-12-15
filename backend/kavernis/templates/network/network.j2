@@ -12,6 +12,15 @@ KeepConfiguration=yes
 {% endif %}{% if link_local_addressing is not none %}LinkLocalAddressing={{ link_local_addressing }}
 {% endif %}{% for vlan in vlans %}VLAN={{ vlan }}
 {% endfor %}{% if bridge is not none %}Bridge={{ bridge }}
+{% endif %}{% if pd_link %}DHCPPrefixDelegation=no
+IPv6SendRA=no
+IPv6Forwarding=yes
+{% endif %}{% if pd_upstream %}
+[IPv6AcceptRA]
+DHCPv6Client=no
+UseAutonomousPrefix=no
+UseDNS=no
+UseDomains=no
 {% endif %}{% if dhcp_v4 is not none %}
 [DHCPv4]
 UseHostname={{ dhcp_v4.use_hostname }}

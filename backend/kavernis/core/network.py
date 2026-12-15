@@ -2,6 +2,7 @@
 
 import difflib
 import hashlib
+import json
 import os
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
@@ -11,6 +12,12 @@ from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 
+from kavernis.backends.dhcpv6_pd import (
+    POLICY,
+    DelegationStatus,
+    native_for,
+    observe,
+)
 from kavernis.backends.network_runtime import (
     DEFAULT_VERIFICATION_TIMEOUT,
     LinuxNetworkRuntimeInspector,
@@ -92,6 +99,7 @@ class NetworkStatus:
     applied_revision: str | None
     drift: tuple[ArtifactDrift, ...]
     last_outcome: ApplyOutcome | None
+    delegation: DelegationStatus | None = None
 
 
 @dataclass(frozen=True)
@@ -352,7 +360,7 @@ class NetworkStateService:
             self.inspector.inspect(self._inspection_timeout),
         )
         risk = assess_apply_risk(
-            rendered.files, candidate.files, transition_plan, drift
+            rendered.artifacts, candidate.artifacts, transition_plan, drift
         )
         return previous, transition_plan, risk
 
@@ -375,8 +383,10 @@ class NetworkStateService:
         )
         if applied is None:
             transition = draft_transition(None, model)
-            return candidate, transition, assess_apply_risk(
-                {}, candidate.files, transition, ()
+            return (
+                candidate,
+                transition,
+                assess_apply_risk({}, candidate.artifacts, transition, ()),
             )
         previous, rendered = self._applied_baseline(applied)
         transition = plan_transition(
@@ -387,8 +397,12 @@ class NetworkStateService:
         drift = self.backend.inspect_artifact_drift(
             applied.artifact_hashes, self.paths.networkd_path
         )
-        return candidate, transition, assess_apply_risk(
-            rendered.files, candidate.files, transition, drift
+        return (
+            candidate,
+            transition,
+            assess_apply_risk(
+                rendered.artifacts, candidate.artifacts, transition, drift
+            ),
         )
 
     def _activate(
@@ -511,6 +525,13 @@ class NetworkStateService:
                 (),
                 last_outcome,
             )
+        delegation = None
+        if POLICY in applied.artifact_hashes:
+            _, rendered = self._applied_baseline(applied)
+            delegation = observe(
+                json.loads(rendered.pd[POLICY]),
+                native_for(self.paths.networkd_path, self.reload_timeout),
+            )
         if desired_revision != applied.revision:
             matches = desired_revision is None and self.history.contents_match(
                 applied.revision, files
@@ -522,6 +543,7 @@ class NetworkStateService:
                     applied.revision,
                     (),
                     last_outcome,
+                    delegation,
                 )
             desired_revision = applied.revision
         drift = self.backend.inspect_artifact_drift(
@@ -533,6 +555,7 @@ class NetworkStateService:
             applied.revision,
             drift,
             last_outcome,
+            delegation,
         )
 
     def history_revisions(self) -> list[HistoryRevision]:

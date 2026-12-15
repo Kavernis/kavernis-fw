@@ -285,8 +285,8 @@ History captures the actual resource bytes and optional file presence. The publi
 configuration directory is not made into a Kavernis-owned Git repository.
 SQLite stores operational metadata, never a second desired-state configuration.
 `status` reports not yet applied, pending changes, in sync, or artifact drift.
-Drift covers missing, modified and unexpected owned artifacts, not live runtime
-address or route changes.
+Drift covers missing, modified and unexpected owned artifacts. DHCPv6-PD status
+also shows live allocations separately from artifact drift.
 
 Rollback uses the same acknowledgement rule as apply. Omit `--confirm` for a
 rollback that leaves native configuration and topology intact. An acknowledged
@@ -303,6 +303,15 @@ This is a breaking architecture change for development installations. There is
 no compatibility adapter, migration command, version detection or cross-version
 rollback. Follow the [development upgrade procedure](docs/development-cleanup.md)
 before using an existing installation with this layout.
+
+## DHCPv6 Prefix Delegation
+
+A physical WAN can request one or more DHCPv6 prefix associations with
+dhcpcd while networkd continues to manage IPv4 and link configuration.
+Kavernis maps each returned prefix to configured LAN `/64` networks and
+can advertise them with radvd. See the [DHCPv6-PD guide](docs/dhcpv6-prefix-delegation.md)
+for package and forwarding requirements, complete single-`/64` and
+multi-VLAN examples, status and recovery.
 
 ## Development and scope
 
@@ -325,7 +334,7 @@ safety gates and report handling, see [Debian 13 integration testing](docs/debia
 
 The implementation covers physical/VLAN/bridge devices, logical L3 interfaces,
 existing IP client/addressing modes, static routing, editing, history, state and
-rollback. DHCP/RA/DNS servers, Prefix Delegation, firewall/NAT, VPN, bonding,
+rollback. DHCP and DNS servers, firewall/NAT, VPN, bonding,
 advanced routing and high availability are future
 work. No service placeholders are part of this model.
 

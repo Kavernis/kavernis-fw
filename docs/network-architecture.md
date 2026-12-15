@@ -105,6 +105,21 @@ are removed on apply. Recovery restores the previous artifact bytes with atomic
 per-file replacement and removes newly introduced files. Native files have
 explicit mode `0644`; writes and directory changes are flushed before reload.
 
+## Dynamic prefix delegation
+
+IP family settings can carry a DHCPv6 client identity and immutable IA and
+LAN allocation policies. Topology resolves the logical references and rejects
+ambiguous IPv6 ownership before either backend renders. The networkd candidate
+and dedicated dhcpcd and RA service artifacts share the network revision,
+artifact drift checks, and transaction. Existing non-PD files retain their
+format.
+
+The service callback reads the Trixie dhcpcd lease event, checks actual prefix
+ranges, and reconciles the leased Linux addresses and RA configuration.
+Dynamic values live in lease files and runtime state. Applied metadata records
+the native policy and service activation. The [DHCPv6-PD guide](dhcpv6-prefix-delegation.md)
+documents the native ownership boundary and status.
+
 ## Desired editing and transactions
 
 One advisory network lock covers editing, apply and rollback. Editors receive a
@@ -205,7 +220,7 @@ Replacement is atomic per file, not a crash-atomic transaction spanning all YAML
 files, native files, Git and SQLite. Advisory locking cannot protect against
 writers that ignore it or guarantee recovery from power loss across all stores.
 
-The model intentionally excludes network servers, firewall/NAT, Prefix Delegation,
+The model intentionally excludes network servers, firewall/NAT,
 bonds, tunnels, advanced routing, bridge VLAN filtering and other advanced device
 settings. There is no legacy parser, automatic migration or cross-version history
 support. Existing development state must be archived/reset as documented in
