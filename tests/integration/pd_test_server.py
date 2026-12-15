@@ -5,6 +5,7 @@ The control file (JSON, replaced atomically by the test) decides every answer:
 ``"<iaid>": ["<prefix>", ...]``   prefixes granted to that IA_PD; none refuses
                                     it with status NoPrefixAvail
 ``"lifetime": N``                  valid lifetime in seconds (default 24)
+``"renew_after": N``               seconds before T1 (default 4), with T2 at twice T1
 ``"address": "<ip>"``              IA_NA address granted to a client asking for one
 ``"alternate": true``              answer with another server DUID
 ``"ignore": [type, ...]``          DHCPv6 message types never answered
@@ -131,7 +132,8 @@ def _association(policy, iaid, header):
     for prefix in policy.get("invalid", {}).get(iaid, []):
         body += iaprefix(prefix, valid + 10, valid)
     body += bytes.fromhex(policy.get("garbage", {}).get(iaid, ""))
-    return option(25, header + struct.pack("!II", 4, 8) + body)
+    renew = policy.get("renew_after", 4)
+    return option(25, header + struct.pack("!II", renew, renew * 2) + body)
 
 
 if __name__ == "__main__":

@@ -87,7 +87,10 @@ EOF
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
     systemd systemd-resolved iproute2 git python3 python3-pytest \
-    python3-jinja2 python3-pydantic python3-yaml dhcpcd-base radvd dnsmasq-base
+    python3-jinja2 python3-pydantic python3-yaml dhcpcd radvd dnsmasq-base
+
+# The native campaign needs both vendor units to exercise boot conflicts.
+systemctl disable --now dhcpcd.service radvd.service
 
 cat > /etc/systemd/network/10-kavernis-management.network <<EOF
 [Match]

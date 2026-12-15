@@ -140,6 +140,7 @@ def start_capture(interface, seconds):
 
 def collect(process):
     output, _ = process.communicate(timeout=120)
+    assert process.returncode == 0, "router advertisement capture failed"
     return [json.loads(line) for line in output.splitlines() if line]
 
 
@@ -158,7 +159,9 @@ def _stop(process):
     process.wait(timeout=8)
 
 
-def build_topology(stack: ExitStack, control: Path) -> None:
+def build_topology(
+    stack: ExitStack, control: Path, *, wan_mac: str | None = None
+) -> None:
     """Namespaces, veth peers, the fake ISP and its control files.
 
     ``control`` holds the ISP's control, wire and DHCPv4 lease files. Everything
@@ -174,6 +177,7 @@ def build_topology(stack: ExitStack, control: Path) -> None:
             "link",
             "add",
             device,
+            *(("address", wan_mac) if device == WAN and wan_mac else ()),
             "type",
             "veth",
             "peer",
@@ -207,6 +211,9 @@ def build_topology(stack: ExitStack, control: Path) -> None:
         "interface isp { AdvSendAdvert on; AdvManagedFlag on; "
         "MinRtrAdvInterval 3; MaxRtrAdvInterval 5; };\n"
     )
+    lease_file = control / "lease.json"
+    if not lease_file.exists():
+        lease_file.write_text("{}\n")
     log = (control / "server.log").open("w")
     stack.callback(log.close)
     for args in (

@@ -53,14 +53,16 @@ def test_a_full_fake_isp_reply_parses_with_the_runtime():
     association = server._association(
         {
             "10": ["2001:db8:1200::/56"],
-            "lifetime": 60,
+            "lifetime": 600,
+            "renew_after": 180,
             "exclude": {"10": ["2001:db8:1200::/64"]},
             "invalid": {"10": ["2001:db8:1700::/56"]},
             "garbage": {"10": "00ff0003414141"},
         },
         "10",
-        struct.pack("!I", 10) + bytes(8),
+        struct.pack("!I", 10),
     )
+    assert struct.unpack_from("!III", association, offset=4) == (10, 180, 360)
     parsed = runtime.parse_lease(bytes.fromhex("07000000") + association, 0)
     assert [(lease.network, lease.excluded) for lease in parsed.prefixes] == [
         ("2001:db8:1200::/56", "2001:db8:1200::/64")

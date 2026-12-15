@@ -4,11 +4,12 @@ Runs inside the client network namespace of the Debian VM fixture:
 
     ra_capture.py <interface> <seconds>
 
-It sends one Router Solicitation, then prints one JSON object per Router
-Advertisement received until the time is up. Prefix lifetimes are the values on
-the wire, so a test can tell a deprecation (preferred 0) from a countdown.
+It sends a Router Solicitation when IPv6 is ready and prints one JSON object
+per Router Advertisement received until the time is up. The captured lifetimes
+let a test distinguish deprecation (preferred 0) from a countdown.
 """
 
+import errno
 import json
 import socket
 import struct
@@ -53,9 +54,17 @@ def main(interface: str, seconds: float) -> None:
     blocked[ROUTER_ADVERTISEMENT >> 5] &= ~(1 << (ROUTER_ADVERTISEMENT & 31))
     sock.setsockopt(socket.IPPROTO_ICMPV6, ICMP6_FILTER, struct.pack("=8I", *blocked))
     index = socket.if_nametoindex(interface)
-    sock.sendto(
-        bytes([ROUTER_SOLICITATION, 0, 0, 0, 0, 0, 0, 0]), ("ff02::2", 0, 0, index)
-    )
+    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+    try:
+        sock.sendto(
+            bytes([ROUTER_SOLICITATION, 0, 0, 0, 0, 0, 0, 0]),
+            ("ff02::2", 0, 0, index),
+        )
+    except OSError as error:
+        # Keep listening for periodic RAs if the client address is still
+        # tentative when the capture starts.
+        if error.errno not in (errno.EADDRNOTAVAIL, errno.ENETUNREACH):
+            raise
     deadline = time.monotonic() + seconds
     while (remaining := deadline - time.monotonic()) > 0:
         sock.settimeout(remaining)

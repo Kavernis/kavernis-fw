@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from kavernis.backends import dhcpv6_pd
+from kavernis.backends import dhcpv6_pd, pd_runtime
 from kavernis.backends.dhcpv6_pd import (
     RA_SERVICE,
     RECONCILER_SERVICE,
@@ -71,7 +71,7 @@ def pd_vm(tmp_path):
         pytest.skip("requires explicitly designated disposable systemd-networkd VM")
     assert os.geteuid() == 0
     run("systemd-detect-virt", "--vm")
-    for package in ("dhcpcd-base", "radvd", "dnsmasq-base"):
+    for package in ("dhcpcd", "dhcpcd-base", "radvd", "dnsmasq-base"):
         assert (
             run("dpkg-query", "-W", "-f=${db:Status-Status}", package).stdout
             == "installed"
@@ -410,7 +410,7 @@ def test_radvd_restart_restores_its_configuration_and_leaves_addresses_alone(pd_
 
 def test_a_lan_flap_does_not_disturb_the_other_lans(pd_vm):
     state = pd_vm
-    lease(state, THREE_LANS)
+    lease(state, {**THREE_LANS, "renew_after": 180})
     apply_three_lans(state)
     bound(state)
     pids = main_pid(RA_SERVICE)
@@ -430,14 +430,13 @@ def test_a_lan_flap_does_not_disturb_the_other_lans(pd_vm):
     assert {name: owned(name) for name in other} == other
     ras = collect(observed)
     # The other LAN never saw its prefix deprecated.
-    assert all(
-        preferred > 0 for _, preferred in advertised(ras, "2001:db8:1200:2::/64")
-    )
+    observed_prefix = advertised(ras, "2001:db8:1200:2::/64")
+    assert observed_prefix and all(preferred > 0 for _, preferred in observed_prefix)
 
 
 def test_a_lan_link_that_appears_late_is_addressed_when_it_does(pd_vm):
     state = pd_vm
-    lease(state, THREE_LANS)
+    lease(state, {**THREE_LANS, "renew_after": 180})
     apply_three_lans(state)
     bound(state)
     run("ip", "link", "delete", "kv-pd-lan30")
@@ -459,7 +458,7 @@ def test_duplicate_address_detection_delay_is_waited_out_automatically(pd_vm):
         Path(f"/proc/sys/net/ipv6/neigh/{name}/retrans_time_ms").write_text("1500")
     observed = start_capture("vlan10", 30)
     time.sleep(1)
-    lease(state, THREE_LANS)
+    lease(state, {**THREE_LANS, "renew_after": 180})
     wait_for(lambda: tentative("kv-pd-lan10"), 30)
     assert status(state).state != "bound"
     # No renewal is due for minutes: the reconciler finishes by itself.
@@ -476,19 +475,20 @@ def test_duplicate_address_detection_delay_is_waited_out_automatically(pd_vm):
 
 def test_loss_and_corruption_of_the_runtime_state_converge_by_themselves(pd_vm):
     state = pd_vm
-    lease(state, THREE_LANS)
+    lease(state, {**THREE_LANS, "renew_after": 180})
     apply_three_lans(state)
     bound(state)
     owned_before = {name: owned(name) for name in ("kv-pd-lan10", "kv-pd-lan30")}
     pid = main_pid(RA_SERVICE)
     path = Path("/run/kavernis-pd/state.json")
 
-    path.unlink()
-    wait_for(lambda: path.exists(), 45)
+    with pd_runtime.locked():
+        path.unlink()
+    wait_for(lambda: any("recovered" in note for note in status(state).notes), 45)
     bound(state)
-    assert any("recovered" in note for note in status(state).notes)
 
-    path.write_text('{"version": 2, "gen')
+    with pd_runtime.locked():
+        path.write_text('{"version": 2, "gen')
     wait_for(lambda: Path("/run/kavernis-pd/state.json.corrupt").exists(), 45)
     wait_for(lambda: path.exists() and json.loads(path.read_text())["version"] == 2)
     bound(state)
@@ -630,10 +630,11 @@ def test_the_duid_on_the_wire_follows_the_configured_type(pd_vm, duid, expected,
     first = wire(state)[0]["duid"]
     assert first == expected() if exact else first.startswith(expected())
     wait_for(lambda: status(state).state == "bound")
-    # The identity never changes while the configuration does not.
+    # Verify a DHCPv6 request sent by the new client process.
+    marker = len(wire(state))
     run("systemctl", "restart", SERVICE)
-    wait_for(lambda: len(wire(state)) > 1)
-    assert {item["duid"] for item in wire(state)} == {first}
+    wait_for(lambda: len(wire(state)) > marker)
+    assert {item["duid"] for item in wire(state)[marker:]} == {first}
 
 
 def test_a_replaced_wan_nic_changes_the_ll_duid_and_never_rebinds_the_old_lease(pd_vm):
@@ -756,11 +757,16 @@ def test_a_service_that_fails_to_start_puts_the_previous_services_back(
     changed["interfaces"][0]["ipv6"]["delegations"][0]["requested_prefix_length"] = 52
     state.paths.interfaces_path.write_text(yaml.safe_dump(changed))
 
-    def fail(self, artifacts):
-        raise PrefixDelegationError("injected client startup failure")
+    activate = PrefixDelegationBackend.activate
+
+    def fail_candidate(self, artifacts):
+        if artifacts != before:
+            assert self.installed() == artifacts
+            raise PrefixDelegationError("injected client startup failure")
+        activate(self, artifacts)
 
     with monkeypatch.context() as patch:
-        patch.setattr(PrefixDelegationBackend, "activate", fail)
+        patch.setattr(PrefixDelegationBackend, "activate", fail_candidate)
         with pytest.raises(PrefixDelegationError, match="injected"):
             state.apply(confirmed=True)
     assert backend().installed() == before

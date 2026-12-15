@@ -213,9 +213,11 @@ the existing test guards.
 
 ## DHCPv6-PD campaign
 
-The golden-image preparation installs `dhcpcd-base`, `radvd`, and
-`dnsmasq-base`. Rebuild older images or add those packages to a fresh
-disposable overlay. The PD tests use two guest-local network namespaces for
+The golden-image preparation installs `dhcpcd` (which includes the client
+through `dhcpcd-base`), `radvd`, and `dnsmasq-base`. It disables the stock
+dhcpcd and radvd services so the campaign can exercise boot-time conflicts
+deliberately. Rebuild older images or install these packages and disable the
+stock services in a fresh disposable overlay. The PD tests use two guest-local network namespaces for
 the simulated ISP and LAN client and distinct veth and VLAN links
 (`tests/integration/pd_topology.py`). They use dnsmasq for DHCPv4, radvd for the
 fake upstream RA, and a small DHCPv6 responder (`pd_test_server.py`) that records
@@ -256,10 +258,12 @@ sudo env KAVERNIS_PD_REBOOT_PHASE=verify KAVERNIS_DISPOSABLE_NETWORKD_VM=1 \
     pytest -q tests/integration/test_pd_reboot_vm.py
 ```
 
-It shows the enabled client starting before its WAN exists and retrying, the
-stored lease and identity surviving (a Rebind under the same DUID, not a new
-Solicit), the reconciler and radvd returning by themselves, and nothing competing
-at boot; it removes everything at the end.
+The fixture keeps its networkd files in the persistent
+`/usr/local/lib/systemd/network` directory and uses the same test WAN MAC in
+both phases. It verifies a changed boot ID, systemd retries before the WAN
+appears, a Rebind under the same DUID, and the reconciler and radvd returning
+on their own. Teardown removes the fixture's files and services.
+[Debian systemd.network(5)](https://manpages.debian.org/trixie/systemd/systemd.network.5.en.html)
 
 The pure parts of these fixtures (what the fake ISP encodes, what the capture
 decodes) are unit tested offline in `tests/unit/test_vm_helpers.py`, so a wrong
