@@ -387,3 +387,31 @@ def test_native_candidate_validation_rejects_modified_client_config():
     candidate.pd[native.CONFIG] += "ipv6rs\n"
     with pytest.raises(ValueError, match="generated files disagree"):
         networkd.validate(candidate)
+
+
+def test_native_duids_keep_stable_identity(tmp_path, monkeypatch):
+    address = "aa:bb:cc:dd:ee:ff"
+    wan = tmp_path / "enp1s0"
+    wan.mkdir()
+    (wan / "address").write_text(address + "\n")
+    (wan / "type").write_text("1")
+    (wan / "uevent").write_text("INTERFACE=enp1s0\n")
+    machine_id = tmp_path / "machine-id"
+    machine_id.write_text("484f1a8bbeea4a01afb22d75df59366d\n")
+    monkeypatch.setattr(runtime, "SYS_NET", tmp_path)
+    monkeypatch.setattr(runtime, "MACHINE_ID", machine_id)
+    monkeypatch.setattr(runtime, "LEASES", tmp_path)
+    monkeypatch.setattr(runtime.time, "time", lambda: 946684900)
+    policy = {"duid": "ll", "device": wan.name}
+    assert runtime.ethernet_wan(wan.name) == wan
+    assert runtime.client_duid(policy) == f"00:03:00:01:{address}"
+    policy["duid"] = "llt"
+    assert runtime.client_duid(policy) == f"00:01:00:01:00:00:00:64:{address}"
+    monkeypatch.setattr(runtime.time, "time", lambda: 946685000)
+    assert runtime.client_duid(policy) == f"00:01:00:01:00:00:00:64:{address}"
+    first = runtime.client_duid({**policy, "duid": "auto"})
+    assert first.startswith("00:04:") and len(first.split(":")) == 18
+    assert runtime.client_duid({**policy, "duid": "uuid"}) == first
+    (wan / "uevent").write_text("DEVTYPE=wlan\n")
+    with pytest.raises(ValueError, match="wired Ethernet"):
+        runtime.ethernet_wan(wan.name)

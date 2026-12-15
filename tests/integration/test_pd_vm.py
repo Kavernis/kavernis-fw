@@ -348,7 +348,7 @@ def _wire(tmp_path):
     ]
 
 
-def test_multiple_associations_prefixes_and_restart(pd_vm, tmp_path):
+def test_multiple_associations_prefixes_and_restart(pd_vm, tmp_path, monkeypatch):
     state = pd_vm
     write_interfaces(
         state,
@@ -405,3 +405,27 @@ def test_multiple_associations_prefixes_and_restart(pd_vm, tmp_path):
     run("systemctl", "restart", "systemd-networkd")
     wait_for(lambda: status(state).state == "bound")
     assert state.history_revisions() == revisions
+
+    assert run("systemctl", "is-enabled", SERVICE).stdout.strip() == "enabled"
+
+    applied = state.store.get_domain_state("network")
+    services = NativePrefixDelegation(Path("/etc/systemd"), 10)
+    previous_files = services.installed()
+    changed = yaml.safe_load(state.paths.interfaces_path.read_text())
+    changed["interfaces"][0]["ipv6"]["delegations"][0]["requested_prefix_length"] = 55
+    state.paths.interfaces_path.write_text(yaml.safe_dump(changed))
+
+    def fail_recording(*args, **kwargs):
+        assert services.installed() != previous_files
+        run("systemctl", "is-active", SERVICE)
+        raise RuntimeError("injected applied-state recording failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state.store, "record_successful_apply", fail_recording)
+        with pytest.raises(
+            RuntimeError, match="injected applied-state recording failure"
+        ):
+            state.apply(confirmed=True)
+    assert services.installed() == previous_files
+    assert state.store.get_domain_state("network") == applied
+    wait_for(lambda: status(state).state == "bound")

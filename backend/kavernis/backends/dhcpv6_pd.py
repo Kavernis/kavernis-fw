@@ -97,7 +97,8 @@ def _event_source() -> str:
 
 
 def _render(policy: dict[str, Any]) -> dict[str, str]:
-    identity = f"{policy['upstream']}:{policy['duid']}:{policy['raw_duid']}"
+    duid = "uuid" if policy["duid"] == "auto" else policy["duid"]
+    identity = f"{policy['upstream']}:{duid}:{policy['raw_duid']}"
     scope = hashlib.sha256(identity.encode()).hexdigest()[:20]
     artifacts = {
         CONFIG: render_template(
@@ -208,6 +209,12 @@ class NativePrefixDelegation:
     ) -> None:
         if not desired:
             return
+        try:
+            pd_runtime.ethernet_wan(json.loads(desired[POLICY])["device"])
+        except (OSError, ValueError) as error:
+            raise PrefixDelegationError(
+                f"cannot verify wired DHCPv6-PD WAN: {error}"
+            ) from error
         if Path("/proc/sys/net/ipv6/conf/all/forwarding").read_text().strip() != "1":
             raise PrefixDelegationError(
                 "DHCPv6-PD requires net.ipv6.conf.all.forwarding=1"

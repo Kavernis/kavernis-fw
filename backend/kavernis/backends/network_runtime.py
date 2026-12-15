@@ -407,7 +407,12 @@ def convergence_issues(
         i.device
         for i in model.interfaces
         if i.addressing.ipv4.mode is IPv4AddressMode.DHCP
-        or i.addressing.ipv6.mode in (IPv6AddressMode.DHCP6, IPv6AddressMode.SLAAC)
+        or i.addressing.ipv6.mode
+        in (
+            IPv6AddressMode.DHCP6,
+            IPv6AddressMode.SLAAC,
+            IPv6AddressMode.DELEGATED,
+        )
     }
     for device in model.devices:
         link = links.get(device.name)

@@ -169,7 +169,8 @@ reports/junit.xml
 reports/network-before.json
 reports/network-after.json
 reports/networkd-journal.log
-reports/metadata.json         revision, Debian/kernel/systemd versions and result
+reports/dhcpv6-pd-journal.log
+reports/metadata.json         revision, platform/package versions and result
 ```
 
 The guest returns pytest's actual nonzero status even if diagnostic collection

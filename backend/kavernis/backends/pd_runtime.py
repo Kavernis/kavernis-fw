@@ -23,6 +23,8 @@ from uuid import NAMESPACE_OID, uuid5
 CONFIG = Path("/etc/systemd/kavernis-pd")
 RUNTIME = Path("/run/kavernis-pd")
 LEASES = Path("/var/lib/dhcpcd")  # Private bind mount in the client unit.
+SYS_NET = Path("/sys/class/net")
+MACHINE_ID = Path("/etc/machine-id")
 RA_UNIT = "kavernis-dhcpv6-pd-ra.service"
 PROTOCOL = "196"
 PROTOCOL_NAMES = {PROTOCOL, hex(int(PROTOCOL))}
@@ -318,9 +320,20 @@ def _lifetime(deadline: int, instant: int) -> str:
     return "forever" if deadline == INFINITE else str(remaining(deadline, instant))
 
 
-def reconcile(policy: Mapping[str, Any], state: dict[str, Any]) -> None:
-    instant = now()
+def reconcile(
+    policy: Mapping[str, Any], state: dict[str, Any], arriving_lan: str | None = None
+) -> None:
     links = link_snapshot()
+    if arriving_lan and state.get("prefixes"):
+        # A carrier event can arrive before networkd's link-local DAD finishes.
+        cutoff = time.monotonic() + 2.5
+        while time.monotonic() < cutoff:
+            link = links.get(arriving_lan)
+            if link is None or _local_link_address(link) is not None:
+                break
+            time.sleep(0.1)
+            links = link_snapshot()
+    instant = now()
     leases = [Lease(**item) for item in state.get("prefixes", ())]
     addresses = [Lease(**item) for item in state.get("wan_addresses", ())]
     desired, errors = allocate(policy, leases, addresses, links, instant)
@@ -486,12 +499,24 @@ def ra_config(policy: Mapping[str, Any]) -> None:
     write_file(RUNTIME / "ra-generation", state.get("generation", ""))
 
 
+def ethernet_wan(device: str) -> Path:
+    link = SYS_NET / device
+    uevent = (link / "uevent").read_text().splitlines()
+    if (
+        (link / "type").read_text().strip() != "1"
+        or "DEVTYPE=wlan" in uevent
+        or (link / "wireless").exists()
+    ):
+        raise ValueError(f"{device}: DHCPv6-PD requires a wired Ethernet WAN")
+    return link
+
+
 def client_duid(policy: Mapping[str, Any]) -> str:
     kind = policy["duid"]
     if kind == "raw":
         return str(policy["raw_duid"])
     if kind in {"auto", "uuid"}:
-        machine = Path("/etc/machine-id").read_text().strip()
+        machine = MACHINE_ID.read_text().strip()
         if not re.fullmatch(r"[0-9a-f]{32}", machine) or int(machine, 16) == 0:
             raise ValueError(
                 "a stable /etc/machine-id is required for DHCPv6 DUID-UUID"
@@ -499,12 +524,8 @@ def client_duid(policy: Mapping[str, Any]) -> str:
         return (
             b"\x00\x04" + uuid5(NAMESPACE_OID, f"kavernis-dhcpv6:{machine}").bytes
         ).hex(":")
-    mac = bytes.fromhex(
-        Path(f"/sys/class/net/{policy['device']}/address")
-        .read_text()
-        .strip()
-        .replace(":", "")
-    )
+    mac_address = SYS_NET / policy["device"] / "address"
+    mac = bytes.fromhex(mac_address.read_text().strip().replace(":", ""))
     if len(mac) != 6 or not any(mac):
         raise ValueError("DUID-LL and DUID-LLT require an Ethernet WAN MAC address")
     if kind == "ll":
@@ -512,6 +533,13 @@ def client_duid(policy: Mapping[str, Any]) -> str:
     stamp = LEASES / f"llt-{mac.hex()}"
     if not stamp.exists():
         write_file(stamp, str((int(time.time()) - 946684800) % (1 << 32)))
+        with stamp.open("rb") as file:
+            os.fsync(file.fileno())
+        directory = os.open(stamp.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     return (b"\x00\x01\x00\x01" + int(stamp.read_text()).to_bytes(4, "big") + mac).hex(
         ":"
     )
@@ -523,6 +551,7 @@ def main() -> None:
     if action == "start":
         if Path("/proc/sys/net/ipv6/conf/all/forwarding").read_text().strip() != "1":
             raise ValueError("enable global IPv6 forwarding before starting DHCPv6-PD")
+        ethernet_wan(policy["device"])
         os.execv(
             "/usr/sbin/dhcpcd",
             [
@@ -538,6 +567,7 @@ def main() -> None:
         ra_config(policy)
         return
     state = read_state()
+    arriving_lan = None
     if action == "stop":
         policy["ra"] = []
         state.update(prefixes=[], wan_addresses=[], refused={}, reason="STOP6")
@@ -572,7 +602,9 @@ def main() -> None:
             state.update(prefixes=[], wan_addresses=[], refused={}, reason=reason)
         elif reason not in LINK_EVENTS or device not in policy["names"]:
             return
-    reconcile(policy, state)
+        elif reason == "CARRIER" and device != policy["device"]:
+            arriving_lan = device
+    reconcile(policy, state, arriving_lan)
     if action == "stop" and state.get("installing"):
         raise ValueError("could not retire all DHCPv6-PD addresses")
 
