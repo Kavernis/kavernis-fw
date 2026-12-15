@@ -1,5 +1,6 @@
 """Controlled DHCPv6-PD responder for the isolated Debian VM fixture."""
 
+import errno
 import ipaddress
 import json
 import socket
@@ -74,7 +75,13 @@ def serve(device, control, observations):
         with observations.open("a") as log:
             log.write(json.dumps({"message": message, "hints": hints, **ids}) + "\n")
         if policy and message not in policy.get("ignore", []):
-            sock.sendto(response, source)
+            try:
+                sock.sendto(response, source)
+            except OSError as error:
+                # The ISP veth can receive a Rebind before link-local DAD
+                # completes after a carrier cycle. Let the client retransmit.
+                if error.errno not in (errno.EADDRNOTAVAIL, errno.ENETUNREACH):
+                    raise
 
 
 if __name__ == "__main__":
