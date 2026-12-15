@@ -5,7 +5,7 @@ noup
 noconfigure
 nodhcp6
 nogateway
-allowinterfaces {{ names | join(' ') }}
+allowinterfaces {{ wan }}
 script /etc/systemd/kavernis-pd/event
 
 interface {{ wan }}

@@ -1,24 +1,45 @@
 # Managed by Kavernis DHCPv6-PD.
 [Unit]
-Description=Kavernis DHCPv6 prefix delegation
+Description=Kavernis DHCPv6 prefix delegation client
 After=systemd-networkd.service
-Wants=systemd-networkd.service
+Wants=systemd-networkd.service kavernis-dhcpv6-pd-reconciler.service
+# A WAN that appears late (or a daemon that keeps failing) is retried forever.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
 Environment=PYTHONNOUSERSITE=1
 ExecStart=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event start
-ExecStopPost=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event stop
+ExecStopPost=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event stopped
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
-StateDirectory=kavernis-pd/leases-{{ identity_scope }}
+StateDirectory=kavernis-pd/leases-{{ scope }}
 StateDirectoryMode=0700
 RuntimeDirectory=kavernis-pd/client
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
-BindPaths=/var/lib/kavernis-pd/leases-{{ identity_scope }}:/var/lib/dhcpcd
+BindPaths=/var/lib/kavernis-pd/leases-{{ scope }}:/var/lib/dhcpcd
 BindPaths=/run/kavernis-pd/client:/run/dhcpcd
+# dhcpcd's privilege separation chroots and changes user, binds the DHCPv6
+# client port and opens raw ICMPv6 and UDP sockets. The hook adds addresses.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SYS_CHROOT CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kavernis-pd /var/lib/dhcpcd /run/kavernis-pd /run/dhcpcd
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

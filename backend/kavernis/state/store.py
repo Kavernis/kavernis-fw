@@ -30,6 +30,11 @@ class StateStore(Protocol):
         operation: ApplyOperationKind = ApplyOperationKind.APPLY,
         *,
         commit: ApplyCommit | None = None,
+        artifact_contents: Mapping[str, bytes] | None = None,
+    ) -> None: ...
+
+    def adopt_artifact_contents(
+        self, domain: str, contents: Mapping[str, bytes]
     ) -> None: ...
 
     def record_failed_apply(

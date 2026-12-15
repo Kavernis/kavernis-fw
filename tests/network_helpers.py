@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from kavernis.backends.dhcpv6_pd import PrefixDelegationPaths
 from kavernis.config.layout import NetworkDesiredState
 from kavernis.config.network import (
     DevicesConfig,
@@ -46,7 +47,7 @@ def write_desired(directory: Path, address="192.168.10.1/24") -> None:
     (directory / "routing.yaml").write_text("version: 2\ngateways: []\nroutes: []\n")
 
 
-def service(tmp_path: Path) -> NetworkStateService:
+def service(tmp_path: Path, **overrides) -> NetworkStateService:
     directory = tmp_path / "etc/network"
     return NetworkStateService(
         NetworkStatePaths(
@@ -57,9 +58,15 @@ def service(tmp_path: Path) -> NetworkStateService:
             database_path=tmp_path / "state.db",
             networkd_path=tmp_path / "networkd",
             lock_path=tmp_path / "run/network.lock",
+            delegation=PrefixDelegationPaths(
+                tmp_path / "etc-kavernis-pd",
+                tmp_path / "etc-system",
+                tmp_path / "var-lib-pd",
+            ),
         ),
         inspector=PhysicalRuntime(tmp_path / "networkd"),
         verification_timeout=0.02,
+        **overrides,
     )
 
 

@@ -2,15 +2,32 @@
 [Unit]
 Description=Kavernis delegated IPv6 router advertisements
 After=kavernis-dhcpv6-pd.service
-PartOf=kavernis-dhcpv6-pd.service
-BindsTo=kavernis-dhcpv6-pd.service
 
 [Service]
 Type=exec
 Environment=PYTHONNOUSERSITE=1
 ExecStartPre=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event ra-config
-ExecStart=/usr/sbin/radvd -n -m stderr -C /run/kavernis-pd/radvd.conf -p /run/kavernis-pd/radvd.pid
-ExecReload=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event ra-config
+ExecStart=/usr/sbin/radvd -n -m stderr -u radvd -C /run/kavernis-pd/radvd.conf -p /run/kavernis-pd/radvd.pid
 ExecReload=/usr/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3
+# radvd opens its raw ICMPv6 socket as root, then drops to the radvd user and
+# rereads radvd.conf on reload, so that file is world readable by design.
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN CAP_SETUID CAP_SETGID
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ReadWritePaths=/run/kavernis-pd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native

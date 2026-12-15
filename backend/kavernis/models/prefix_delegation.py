@@ -38,3 +38,34 @@ class PrefixDelegation:
     prefix_only: bool
     duid: Duid
     associations: tuple[PrefixAssociation, ...]
+
+
+@dataclass(frozen=True)
+class AssociationStatus:
+    """Observed state of one IA_PD and the downstream networks derived from it."""
+
+    iaid: int
+    state: str
+    prefixes: tuple[str, ...] = ()
+    allocations: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class DelegationStatus:
+    """Observed DHCPv6-PD runtime, kept apart from the desired and applied state.
+
+    ``verified`` lists what this report actually read from systemd and the
+    kernel. ``assumed`` lists what Kavernis cannot observe and only presumes.
+    """
+
+    upstream: str
+    device: str
+    duid: str
+    state: str
+    ra: str
+    associations: tuple[AssociationStatus, ...] = ()
+    components: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    verified: tuple[str, ...] = ()
+    assumed: tuple[str, ...] = ()

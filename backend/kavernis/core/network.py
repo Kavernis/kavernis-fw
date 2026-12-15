@@ -2,7 +2,6 @@
 
 import difflib
 import hashlib
-import json
 import os
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
@@ -12,12 +11,7 @@ from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 
-from kavernis.backends.dhcpv6_pd import (
-    POLICY,
-    DelegationStatus,
-    native_for,
-    observe,
-)
+from kavernis.backends.dhcpv6_pd import PrefixDelegationBackend, PrefixDelegationPaths
 from kavernis.backends.network_runtime import (
     DEFAULT_VERIFICATION_TIMEOUT,
     LinuxNetworkRuntimeInspector,
@@ -28,10 +22,8 @@ from kavernis.backends.network_runtime import (
 from kavernis.backends.networkd import (
     NetworkBackend,
     NetworkdApplyError,
-    NetworkdConfiguration,
     SystemdNetworkdBackend,
     apply,
-    generate,
 )
 from kavernis.config.errors import ConfigurationError
 from kavernis.config.layout import (
@@ -47,8 +39,11 @@ from kavernis.config.network import (
     parse_document,
 )
 from kavernis.config.resolver import resolve_network
+from kavernis.core.network_activation import ServiceBackend, activate_network
+from kavernis.core.network_candidate import NetworkCandidate, build_candidate
 from kavernis.core.network_risk import (
     NetworkApplyRisk,
+    NetworkNotice,
     NetworkRiskAcknowledgementRequired,
     assess_apply_risk,
 )
@@ -59,6 +54,7 @@ from kavernis.core.network_transition import (
 )
 from kavernis.core.topology import resolve_topology
 from kavernis.models.network import NetworkModel
+from kavernis.models.prefix_delegation import DelegationStatus
 from kavernis.state.history import DesiredStateHistory
 from kavernis.state.lock import network_lock
 from kavernis.state.models import (
@@ -89,6 +85,9 @@ class NetworkStatusKind(StrEnum):
     IN_SYNC = "in sync"
     PENDING_CHANGES = "pending changes"
     DRIFT_DETECTED = "drift detected"
+    # The desired revision is applied, but this Kavernis would generate other
+    # native artifacts (a software update): `plan` shows the reconciliation.
+    RECONCILIATION_PENDING = "reconciliation pending"
     NOT_YET_APPLIED = "not yet applied"
 
 
@@ -111,6 +110,7 @@ class NetworkStatePaths:
     database_path: Path = Path("/var/lib/kavernis/state.db")
     networkd_path: Path = Path("/etc/systemd/network")
     lock_path: Path = Path("/run/kavernis/network.lock")
+    delegation: PrefixDelegationPaths = PrefixDelegationPaths()
 
 
 class NetworkStateService:
@@ -125,6 +125,7 @@ class NetworkStateService:
         backend: NetworkBackend | None = None,
         verification_timeout: float | None = None,
         reload_timeout: float = 15.0,
+        services: ServiceBackend | None = None,
     ) -> None:
         inspection_timeout = (
             DEFAULT_VERIFICATION_TIMEOUT
@@ -148,6 +149,11 @@ class NetworkStateService:
         self.backend = backend or SystemdNetworkdBackend(
             activation=lambda *args, **kwargs: apply(*args, **kwargs)
         )
+        self.services: ServiceBackend = services or PrefixDelegationBackend(
+            paths.delegation, reload_timeout
+        )
+        # Non-fatal findings of the last successful operation, for presentation.
+        self.warnings: list[str] = []
 
     @contextmanager
     def network_write_transaction(self) -> Iterator[None]:
@@ -298,32 +304,80 @@ class NetworkStateService:
                     )
             raise
 
+    def _applied_artifacts(
+        self, applied: AppliedDomainState, *, persist: bool = False
+    ) -> Mapping[str, bytes]:
+        """The exact bytes recorded as applied, never a regeneration of them.
+
+        Rows written before schema 3 stored hashes only. Those bytes are adopted
+        from the host, and only when every installed artifact still matches its
+        recorded hash, so the baseline is proven rather than rebuilt by whatever
+        generator this version happens to contain.
+        """
+        if applied.artifact_contents is not None:
+            return applied.artifact_contents
+        installed = {
+            **self.backend.installed_artifacts(self.paths.networkd_path),
+            **self.services.installed(),
+        }
+        digests = {
+            name: hashlib.sha256(content).hexdigest()
+            for name, content in installed.items()
+        }
+        if digests != dict(applied.artifact_hashes):
+            raise NetworkdApplyError(
+                "the applied artifacts were recorded before their bytes were "
+                "stored and no longer match the host; reconcile the installation "
+                "in a controlled maintenance environment"
+            )
+        if persist:
+            self.store.adopt_artifact_contents(NETWORK_DOMAIN, installed)
+        return installed
+
     def _applied_baseline(
-        self, applied: AppliedDomainState
-    ) -> tuple[NetworkModel, NetworkdConfiguration]:
+        self, applied: AppliedDomainState, *, persist: bool = False
+    ) -> "AppliedBaseline":
         files = {
             name: self.history.read_revision(applied.revision, name)
             for name in self.history.file_names(applied.revision)
         }
-        previous = _resolve(
+        model = _resolve(
             desired_from_files(files, "previous successfully applied revision")
         )
-        rendered = generate(previous)
-        if self.backend.artifact_hashes(rendered) != dict(applied.artifact_hashes):
-            raise NetworkdApplyError(
-                "previous applied revision cannot reproduce recorded artifacts; "
-                "cannot safely reconstruct the applied baseline"
-            )
-        return previous, rendered
+        return AppliedBaseline(
+            model,
+            self._applied_artifacts(applied, persist=persist),
+            applied.artifact_hashes,
+        )
+
+    def _drift(self, hashes: Mapping[str, str]) -> tuple[ArtifactDrift, ...]:
+        """Compare every owned artifact on the host with its applied hash."""
+        owned = {name: sha for name, sha in hashes.items() if self.services.owns(name)}
+        native = {
+            name: sha for name, sha in hashes.items() if not self.services.owns(name)
+        }
+        return (
+            *self.backend.inspect_artifact_drift(native, self.paths.networkd_path),
+            *self.services.inspect_artifact_drift(owned),
+        )
+
+    def _candidate_hashes(self, candidate: NetworkCandidate) -> dict[str, str]:
+        return {
+            **self.backend.artifact_hashes(candidate.networkd),
+            **{
+                name: hashlib.sha256(text.encode()).hexdigest()
+                for name, text in candidate.services.items()
+            },
+        }
 
     def _prepare_transition(
         self,
         model: NetworkModel,
-        candidate: NetworkdConfiguration,
+        candidate: NetworkCandidate,
         progress: "_Progress",
         *,
         confirmed: bool,
-    ) -> tuple[NetworkModel | None, NetworkTransitionPlan, NetworkApplyRisk]:
+    ) -> tuple["AppliedBaseline | None", NetworkTransitionPlan, NetworkApplyRisk]:
         # A first apply always installs at least one device file. Avoid creating
         # a state database when that initial activation has not been acknowledged.
         progress.store_ready = self.store.preflight(
@@ -334,13 +388,13 @@ class NetworkStateService:
             if progress.store_ready
             else None
         )
-        previous, rendered = (
-            self._applied_baseline(applied)
+        baseline = (
+            self._applied_baseline(applied, persist=True)
             if applied is not None
-            else (None, NetworkdConfiguration({}))
+            else None
         )
-        expected = applied.artifact_hashes if applied is not None else {}
-        drift = self.backend.inspect_artifact_drift(expected, self.paths.networkd_path)
+        expected = baseline.hashes if baseline is not None else {}
+        drift = self._drift(expected)
         if applied is None and drift:
             raise NetworkdApplyError(
                 "managed artifacts exist without an applied baseline; reconcile "
@@ -355,24 +409,33 @@ class NetworkStateService:
                 "cannot safely retire it through reload"
             )
         transition_plan = plan_transition(
-            previous,
+            baseline.model if baseline is not None else None,
             model,
             self.inspector.inspect(self._inspection_timeout),
         )
         risk = assess_apply_risk(
-            rendered.artifacts, candidate.artifacts, transition_plan, drift
+            baseline.text() if baseline is not None else {},
+            candidate.artifacts,
+            transition_plan,
+            drift,
+            _notices(candidate),
+            self.services.owns,
         )
-        return previous, transition_plan, risk
+        return baseline, transition_plan, risk
 
     def preview(
         self, desired: NetworkDesiredState
-    ) -> tuple[NetworkdConfiguration, NetworkTransitionPlan, NetworkApplyRisk]:
+    ) -> tuple[NetworkCandidate, NetworkTransitionPlan, NetworkApplyRisk]:
         """Render a side-effect-free transition preview for the operator.
 
         If an applied database already exists, the preview reconstructs its
         immutable model and reads the Linux snapshot so structural operations
         are shown against the real baseline. A first-use preview has no
         baseline to inspect and is explicitly a declarative draft only.
+
+        The comparison is against the artifacts recorded as applied, so a
+        Kavernis update that generates other artifacts from an unchanged YAML
+        shows up here as an ordinary, reviewable change.
         """
         candidate = plan_network(desired)
         model = _resolve(desired)
@@ -386,42 +449,46 @@ class NetworkStateService:
             return (
                 candidate,
                 transition,
-                assess_apply_risk({}, candidate.artifacts, transition, ()),
+                assess_apply_risk(
+                    {},
+                    candidate.artifacts,
+                    transition,
+                    (),
+                    _notices(candidate),
+                    self.services.owns,
+                ),
             )
-        previous, rendered = self._applied_baseline(applied)
+        baseline = self._applied_baseline(applied)
         transition = plan_transition(
-            previous,
+            baseline.model,
             model,
             self.inspector.inspect(self._inspection_timeout),
-        )
-        drift = self.backend.inspect_artifact_drift(
-            applied.artifact_hashes, self.paths.networkd_path
         )
         return (
             candidate,
             transition,
             assess_apply_risk(
-                rendered.artifacts, candidate.artifacts, transition, drift
+                baseline.text(),
+                candidate.artifacts,
+                transition,
+                self._drift(applied.artifact_hashes),
+                _notices(candidate),
+                self.services.owns,
             ),
         )
 
     def _activate(
         self,
-        candidate: NetworkdConfiguration,
+        candidate: NetworkCandidate,
         model: NetworkModel,
-        previous: NetworkModel | None,
+        baseline: "AppliedBaseline | None",
         transition_plan: NetworkTransitionPlan,
         revision: str,
         operation: ApplyOperationKind,
         progress: "_Progress",
     ) -> None:
-        recovery_matches = (
-            previous is not None
-            and not self.backend.inspect_artifact_drift(
-                self.backend.artifact_hashes(generate(previous)),
-                self.paths.networkd_path,
-            )
-        )
+        previous = baseline.model if baseline is not None else None
+        recovery_matches = baseline is not None and not self._drift(baseline.hashes)
 
         reconfigure = (
             self.backend.reconfigure_link
@@ -458,14 +525,19 @@ class NetworkStateService:
             self.store.record_successful_apply(
                 NETWORK_DOMAIN,
                 revision,
-                self.backend.artifact_hashes(candidate),
+                self._candidate_hashes(candidate),
                 operation,
                 commit=progress.commit,
+                artifact_contents={
+                    name: text.encode() for name, text in candidate.artifacts.items()
+                },
             )
 
-        self.backend.activate(
-            candidate,
-            self.paths.networkd_path,
+        self.warnings = activate_network(
+            backend=self.backend,
+            services=self.services,
+            candidate=candidate,
+            directory=self.paths.networkd_path,
             model=model,
             verify=verify,
             verify_recovery=verify_recovery,
@@ -480,7 +552,8 @@ class NetworkStateService:
         *,
         confirmed: bool = False,
         report_risk: Callable[[NetworkApplyRisk], None] | None = None,
-    ) -> NetworkdConfiguration:
+    ) -> NetworkCandidate:
+        self.warnings = []
         with (
             self.network_write_transaction(),
             self._operation(ApplyOperationKind.APPLY) as progress,
@@ -489,7 +562,7 @@ class NetworkStateService:
             candidate = plan_network(desired)
             self._require_current(desired.files)
             model = _resolve(desired)
-            previous, transition_plan, risk = self._prepare_transition(
+            baseline, transition_plan, risk = self._prepare_transition(
                 model, candidate, progress, confirmed=confirmed
             )
             if risk.requires_confirmation and not confirmed:
@@ -505,7 +578,7 @@ class NetworkStateService:
             self._activate(
                 candidate,
                 model,
-                previous,
+                baseline,
                 transition_plan,
                 revision,
                 ApplyOperationKind.APPLY,
@@ -526,12 +599,8 @@ class NetworkStateService:
                 last_outcome,
             )
         delegation = None
-        if POLICY in applied.artifact_hashes:
-            _, rendered = self._applied_baseline(applied)
-            delegation = observe(
-                json.loads(rendered.pd[POLICY]),
-                native_for(self.paths.networkd_path, self.reload_timeout),
-            )
+        if any(self.services.owns(name) for name in applied.artifact_hashes):
+            delegation = self.services.observe(self._applied_artifacts(applied))
         if desired_revision != applied.revision:
             matches = desired_revision is None and self.history.contents_match(
                 applied.revision, files
@@ -546,17 +615,33 @@ class NetworkStateService:
                     delegation,
                 )
             desired_revision = applied.revision
-        drift = self.backend.inspect_artifact_drift(
-            applied.artifact_hashes, self.paths.networkd_path
-        )
+        drift = self._drift(applied.artifact_hashes)
+        if drift:
+            kind = NetworkStatusKind.DRIFT_DETECTED
+        elif self._regenerated(files, applied):
+            kind = NetworkStatusKind.RECONCILIATION_PENDING
+        else:
+            kind = NetworkStatusKind.IN_SYNC
         return NetworkStatus(
-            NetworkStatusKind.DRIFT_DETECTED if drift else NetworkStatusKind.IN_SYNC,
+            kind,
             desired_revision,
             applied.revision,
             drift,
             last_outcome,
             delegation,
         )
+
+    def _regenerated(
+        self, files: Mapping[str, bytes], applied: AppliedDomainState
+    ) -> bool:
+        """Whether this Kavernis would generate other artifacts for the same YAML."""
+        try:
+            candidate = plan_network(
+                desired_from_files(dict(files), "current network configuration")
+            )
+        except (ConfigurationError, ValueError):
+            return False
+        return self._candidate_hashes(candidate) != dict(applied.artifact_hashes)
 
     def history_revisions(self) -> list[HistoryRevision]:
         return self.history.list_revisions()
@@ -588,7 +673,8 @@ class NetworkStateService:
         *,
         confirmed: bool = False,
         report_risk: Callable[[NetworkApplyRisk], None] | None = None,
-    ) -> NetworkdConfiguration:
+    ) -> NetworkCandidate:
+        self.warnings = []
         with (
             self.network_write_transaction(),
             self._operation(ApplyOperationKind.ROLLBACK) as progress,
@@ -607,7 +693,7 @@ class NetworkStateService:
             desired = desired_from_files(files, f"revision {revision}")
             candidate = plan_network(desired)
             model = _resolve(desired)
-            applied_model, transition_plan, risk = self._prepare_transition(
+            baseline, transition_plan, risk = self._prepare_transition(
                 model, candidate, progress, confirmed=confirmed
             )
             # Do not overwrite an uncommitted desired state during recovery. Its
@@ -655,7 +741,7 @@ class NetworkStateService:
             self._activate(
                 candidate,
                 model,
-                applied_model,
+                baseline,
                 transition_plan,
                 new_revision,
                 ApplyOperationKind.ROLLBACK,
@@ -676,6 +762,22 @@ class NetworkStateService:
             "network/interfaces.yaml": self.paths.interfaces_path,
             "network/routing.yaml": self.paths.routing_path,
         }
+
+
+@dataclass(frozen=True)
+class AppliedBaseline:
+    """The last applied revision: its model and the exact artifacts installed.
+
+    The artifacts are the recorded bytes. Nothing here depends on the current
+    generators, so a Kavernis update cannot invalidate the baseline.
+    """
+
+    model: NetworkModel
+    artifacts: Mapping[str, bytes]
+    hashes: Mapping[str, str]
+
+    def text(self) -> dict[str, str]:
+        return {name: content.decode() for name, content in self.artifacts.items()}
 
 
 @dataclass
@@ -738,9 +840,17 @@ def load_network(paths: NetworkStatePaths) -> NetworkDesiredState:
     return desired_from_files(files, "network configuration")
 
 
-def plan_network(desired: NetworkDesiredState) -> NetworkdConfiguration:
+def plan_network(desired: NetworkDesiredState) -> NetworkCandidate:
     """Resolve complete network intent and generate a validated candidate."""
-    return generate(_resolve(desired))
+    return build_candidate(_resolve(desired))
+
+
+def _notices(candidate: NetworkCandidate) -> tuple[NetworkNotice, ...]:
+    return (
+        (NetworkNotice.DELEGATED_PREFIX_EXPOSURE,)
+        if candidate.delegation is not None
+        else ()
+    )
 
 
 def _validate_desired_resource(resource: str, contents: bytes) -> None:
