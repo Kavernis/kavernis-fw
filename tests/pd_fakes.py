@@ -116,7 +116,7 @@ def pd_paths(tmp_path: Path) -> PrefixDelegationPaths:
 
 def pd_backend(tmp_path: Path) -> tuple[PrefixDelegationBackend, FakeSystemd]:
     paths = pd_paths(tmp_path)
-    paths.units.mkdir(parents=True, exist_ok=True)
+    paths.units.mkdir(mode=0o755, parents=True, exist_ok=True)
     systemd = FakeSystemd(paths)
     backend = PrefixDelegationBackend(
         paths, 1, systemd=systemd, host=fake_host(tmp_path)

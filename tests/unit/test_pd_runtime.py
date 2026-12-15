@@ -611,7 +611,7 @@ def test_lost_state_is_rebuilt_from_a_lease_written_during_this_boot(host):
 def test_a_lease_from_an_earlier_boot_is_not_trusted_after_state_loss(host):
     wired(host)
     (host.run / "state.json").unlink()
-    old = time.time() - 30 * 86400
+    old = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) - 60
     os.utime(host.policy.lease_file, (old, old))
     host.audit()
     assert host.state().lease is None
@@ -1003,7 +1003,7 @@ def test_a_netlink_overflow_is_not_fatal():
 def test_a_stop_with_no_state_and_an_old_lease_does_not_poll_forever(host):
     wired(host)
     (host.run / "state.json").unlink()
-    old = time.time() - 30 * 86400
+    old = time.time() - time.clock_gettime(time.CLOCK_BOOTTIME) - 60
     os.utime(host.policy.lease_file, (old, old))  # the lease of an earlier boot
     host.event("STOPPED")
     for _ in range(2):
