@@ -9,23 +9,47 @@ Git history and SQLite receipts independent of command syntax; it is not a
 multi-distribution compatibility layer. Kavernis owns appliance networking, but
 never uses that authority to delete an unowned kernel interface.
 
-## DHCPv6 Prefix Delegation transaction
+## One transaction across networkd and the services
 
-PD policy, dhcpcd configuration, the lease-event adapter and service units
-are tracked as native artifacts in the same network revision. The backend
-checks package prerequisites, forwarding, service ownership and unit syntax.
-It stops superseded dedicated services before changing networkd ownership,
-verifies the networkd files and links, then installs and starts the dedicated
-DHCPv6 client. The applied receipt follows the bounded client startup check.
-Acquisition takes place asynchronously.
+The networkd backend owns links and addressing. The DHCPv6-PD service backend
+owns dhcpcd, the reconciler and radvd, which run on those links. Core orders
+their steps (`core/network_activation.py`); neither backend knows the other.
 
-A native or SQLite failure before durable recording triggers recovery of the
-previous service artifacts and topology, followed by restarting the previous
-PD configuration when present. Prefix values can change during reacquisition.
-The same limits on interruption and durable recording apply to both services.
-Changes to the client identity and allocations require `--confirm`. A status
-of awaiting prefix means the client is running without a usable server reply.
-See [DHCPv6 Prefix Delegation](dhcpv6-prefix-delegation.md).
+```text
+prepare   read-only: packages, forwarding, competing services, unit syntax,
+          ownership and permissions of every owned file   → nothing changed yet
+quiesce   stop reconciler, radvd, dhcpcd (a change only; an unchanged, running
+          service is left alone)
+networkd  install, reload, bounded verification of the static runtime
+withdraw  only for a configuration being removed: its addresses and runtime
+          state, through the installed script, once networkd is verified
+install   service artifacts, then start them (after networkd was verified)
+record    one SQLite transaction: revision, hashes and the exact bytes
+cleanup   lease directories no applied configuration refers to (best effort)
+```
+
+A failure before the record is durable restores networkd first, because it owns
+the links, then stops what the failed attempt started, puts the previous service
+artifacts back and starts the previous services. Each step's failure is added to
+the error and none is hidden. A durable or uncertain record is never reverted
+(`COMMITTED` and `COMMIT_ATTEMPTED` skip recovery). A structural topology change
+that can recreate the links also restarts the services.
+
+Stopping a service does not retire its work: the lease, the delegated addresses
+and radvd's countdown outlive a stop, a crash and a restart. Only removing the
+configuration withdraws its addresses, through the installed script, after
+networkd is verified and before the files are deleted. A networkd failure
+therefore never leaves a delegation withdrawn for nothing; if the withdrawal
+itself fails the apply is refused and the previous services come back. Recovery
+from a first apply, which has nothing to go back to, withdraws whatever the
+failed attempt installed. `plan` and `apply` require `--confirm` for any change of the service
+artifacts, and both state that delegated prefixes can make LAN devices reachable
+from external networks.
+
+Recovery reinstalls the bytes captured from the host before mutation. It does
+not regenerate them, so a Kavernis update between two operations cannot change
+what a failed operation restores. See
+[the applied baseline](network-architecture.md#the-applied-baseline).
 
 ## Success means verified static activation
 
@@ -36,10 +60,11 @@ free and does not promise that a live transition is supported.
 Apply and rollback now follow these boundaries:
 
 1. Load/validate YAML, resolve the v2 topology, generate/validate native syntax.
-2. Preflight SQLite, reconstruct the last successfully applied model from its
-   immutable Git revision, and reproduce its recorded artifact hashes. Missing,
-   incompatible or unreproducible history fails safely. SQLite holds metadata,
-   not a duplicate desired topology.
+2. Preflight SQLite and take the last successfully applied model from its
+   immutable Git revision and the exact artifact bytes recorded with it. No
+   generator re-renders the baseline. Missing or incompatible history fails
+   safely. SQLite holds the applied record and its artifact bytes, not a
+   duplicate desired topology.
 3. Classify transitions by device ID/settings/dependencies; check observed Linux
    topology before assuming a managed structural change is safe. Physical kernel
    devices are never deleted or recreated. Require risk acknowledgement before

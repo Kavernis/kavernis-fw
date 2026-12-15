@@ -109,16 +109,68 @@ explicit mode `0644`; writes and directory changes are flushed before reload.
 
 IP family settings can carry a DHCPv6 client identity and immutable IA and
 LAN allocation policies. Topology resolves the logical references and rejects
-ambiguous IPv6 ownership before either backend renders. The networkd candidate
-and dedicated dhcpcd and RA service artifacts share the network revision,
-artifact drift checks, and transaction. Existing non-PD files retain their
-format.
+ambiguous IPv6 ownership before any backend renders. `models/delegation_view.py`
+joins those references with kernel link names once, independently of native
+syntax; the CLI presents it and the service backend renders from it.
 
-The service callback reads the Trixie dhcpcd lease event, checks actual prefix
-ranges, and reconciles the leased Linux addresses and RA configuration.
-Dynamic values live in lease files and runtime state. Applied metadata records
-the native policy and service activation. The [DHCPv6-PD guide](dhcpv6-prefix-delegation.md)
-documents the native ownership boundary and status.
+One network revision therefore has two native artifact owners. The networkd
+backend owns `10-kavernis-*` files. The DHCPv6-PD service backend owns the
+`dhcpv6-pd/` artifacts: the dhcpcd configuration, the typed policy, the lifecycle
+script and three units. They share the revision, the recorded hashes and bytes,
+drift inspection and one transaction, whose order core alone decides
+(`core/network_activation.py`, described in
+[network application safety](network-application-safety.md)). Neither backend
+knows the other and networkd does not orchestrate services: a future DHCP, DNS
+or firewall backend joins the same way.
+
+At run time the dhcpcd lifecycle hook, a reconciler daemon and radvd turn the
+server's lease into addresses and advertisements. Dynamic values live in the
+lease file and in `/run/kavernis-pd`; renewals never touch desired YAML, Git or
+the applied receipts. The [DHCPv6-PD guide](dhcpv6-prefix-delegation.md)
+documents the lifecycle, the ownership boundary and the status.
+
+## The applied baseline
+
+Desired state is YAML (Git history). Applied state is SQLite. Generated
+artifacts are implementation output. The baseline that `plan`, `apply`, `status`
+and recovery compare against is the third thing: **the exact bytes recorded when
+an operation succeeded**, together with the model parsed from that revision's
+YAML.
+
+```text
+applied revision (Git)  → immutable model of what was applied
+applied artifacts (SQLite, one row per file: name, sha256, bytes)
+installed artifacts (host)  → drift = installed bytes vs recorded hash
+candidate (current generators) → plan = candidate vs recorded bytes
+```
+
+Nothing re-renders the old revision with the current generators. A Kavernis
+update that changes a template, the PD script or a unit file therefore cannot
+invalidate the baseline. With unchanged YAML, `status` reports
+`reconciliation pending`, `plan` lists the artifact changes like any other
+change, and `apply --confirm` installs them and records the new bytes. Drift
+stays what it always was: the host differs from what was applied. After a
+failed apply, recovery restores the bytes that were installed (captured from the
+host before mutation), not a regeneration.
+
+Rollback is unchanged and still never restores historical native files: it
+restores the desired YAML and runs the normal pipeline, so its artifacts are the
+current generators' output for the older intent.
+
+AGENTS.md advises against keeping generated contents in SQLite unless a concrete
+requirement needs them. This is that requirement: without the bytes the only
+alternative was to regenerate the baseline, which ties every apply to the exact
+generator that produced the last one. The table stays small (the PD script is
+about sixty kilobytes) and is replaced atomically with the applied record.
+
+Schema 3 adds the `content` column. The migration cannot invent bytes it never
+stored, so rows written by schema 2 are adopted from the host: only when every
+installed artifact still matches its recorded hash, and persisted only inside the
+network lock (`apply` or `rollback`). If any file differs, Kavernis refuses and
+says why; it does not guess. The YAML schema remains versioned by its own
+`version:` field; the baseline model is parsed from history by the current
+parser, so a YAML schema change is a deliberate, documented break (see
+[development cleanup](development-cleanup.md)), whereas a generator change is not.
 
 ## Desired editing and transactions
 
@@ -140,13 +192,14 @@ Configuration-management writers must honor the same advisory lock.
 load and validate desired resources
   → resolve graph and routing
   → generate and validate native candidate
-  → SQLite preflight and applied Git topology reconstruction
+  → SQLite preflight; applied baseline (Git model, recorded artifact bytes)
   → classify transition and check observed topology
   → require explicit acknowledgement of disruptive changes
   → identify/snapshot desired Git revision
-  → install native candidate and reload
+  → quiesce the previous services; install the networkd candidate and reload
   → bounded verification of static Linux state, explicit MTU and networkd association
-  → record successful revision and artifact hashes in SQLite
+  → install and start the service artifacts (only after networkd verified)
+  → record successful revision, artifact hashes and bytes in SQLite
 ```
 
 A failed native transaction restores prior managed artifacts where possible,
@@ -187,8 +240,9 @@ revision. Optional routing removal is reflected in both disk and history.
 
 Status compares desired file contents with the applied revision, then compares
 observed owned artifact hashes with applied hashes. Pending changes take
-precedence over artifact drift. Failure details are recorded separately in
-SQLite; the CLI's status categories remain the existing four categories.
+precedence over artifact drift. When both match but the current generators
+would produce other artifacts, the category is `reconciliation pending`.
+Failure details are recorded separately in SQLite.
 
 ## Operational limits
 

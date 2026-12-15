@@ -309,9 +309,13 @@ before using an existing installation with this layout.
 A physical WAN can request one or more DHCPv6 prefix associations with
 dhcpcd while networkd continues to manage IPv4 and link configuration.
 Kavernis maps each returned prefix to configured LAN `/64` networks and
-can advertise them with radvd. See the [DHCPv6-PD guide](docs/dhcpv6-prefix-delegation.md)
-for package and forwarding requirements, complete single-`/64` and
-multi-VLAN examples, status and recovery.
+can advertise them with radvd. The delegation survives carrier loss, a dhcpcd
+crash and a LAN flap, converges by itself (links, DAD, link-local addresses) and
+reports what it verified separately from what it presumes. Delegated prefixes
+are globally routable: apply a filtering policy suited to your network, as
+Kavernis does not configure one yet. See the [DHCPv6-PD guide](docs/dhcpv6-prefix-delegation.md)
+for package and forwarding requirements, the services it refuses to share a WAN
+with, complete single-`/64` and multi-VLAN examples, status and recovery.
 
 ## Development and scope
 

@@ -216,22 +216,65 @@ the existing test guards.
 The golden-image preparation installs `dhcpcd-base`, `radvd`, and
 `dnsmasq-base`. Rebuild older images or add those packages to a fresh
 disposable overlay. The PD tests use two guest-local network namespaces for
-the simulated ISP and LAN client and distinct veth and VLAN links. They use
-dnsmasq for DHCPv4, radvd for the fake upstream RA, and a small DHCPv6 responder
-that records requested DUIDs, IAs and prefix hints and lets the tests change
-delegated prefixes and lifetimes. The router runs real networkd, dhcpcd and
-radvd. The management link remains outside the test topology.
+the simulated ISP and LAN client and distinct veth and VLAN links
+(`tests/integration/pd_topology.py`). They use dnsmasq for DHCPv4, radvd for the
+fake upstream RA, and a small DHCPv6 responder (`pd_test_server.py`) that records
+requested DUIDs, IAs and prefix hints and lets the tests change delegated prefixes
+and lifetimes, add a Prefix Exclude, an invalid prefix, raw option bytes or a
+failure status, and stay silent for chosen message types. The client namespace
+captures the Router Advertisements it really receives (`ra_capture.py`), so the
+prefix lifetimes asserted are the ones on the wire. The router runs real
+networkd, dhcpcd, radvd and the three Kavernis units. The management link remains
+outside the test topology. Nothing in the Kavernis units is replaced by a fake.
 
-The campaign exercises one `/64`, multiple VLANs, multiple prefixes per IA,
-multiple IAs, partial replies, IPv4 DHCP coexistence, client RA/SLAAC and
-forwarding, renewal, renumbering, expiry, service restart and rollback.
-Commercial ISP behavior requires separate physical testing. These native
-tests use the existing VM guard and stay outside GitHub-hosted CI.
+The campaign covers:
 
-The first complete PD campaign ran 29 tests on Debian 13 with systemd
-257.13 and kernel 6.12.121 on 2026-12-15. It passed both PD cases and
-the existing network tests. A full host reboot and physical ISP tests
-were outside that campaign.
+| Area | Cases |
+| --- | --- |
+| Acquisition | one `/64`; several VLANs; a `/56` and a `/60`; several prefixes in one IA; several IAs; a partial reply; IA_NA together with IA_PD |
+| Renewal and renumbering | renew, rebind, a replaced prefix (the old prefix is seen deprecated on the wire, the new one is announced), expiry when the server goes silent |
+| Interruptions | ISP carrier loss; dhcpcd stopped; **dhcpcd killed with SIGKILL** (addresses and radvd untouched, same DUID, Rebind afterwards); radvd restarted alone; networkd restarted; one LAN flapped without any change on the other LANs |
+| Convergence | a LAN link created late; a delayed DAD (the prefix is announced once DAD ends, with no renewal due); concurrent WAN, LAN and service events end in one consistent state without duplicate addresses |
+| Runtime state | the state file deleted and then corrupted while running; the units converge and radvd never restarts |
+| Replies | an invalid prefix and garbage options next to valid ones; Prefix Exclude; a refused association |
+| Identity | the DUID on the wire for `ll`, `llt`, `auto`, `uuid` and `raw`, stable across a restart; a replaced WAN MAC changes the `ll` DUID and the first message is a Solicit, never a Rebind of the old lease |
+| Services | `dhcpcd.service` or `radvd.service` enabled for the next boot blocks the apply and is not touched |
+| Transactions | an acknowledgement is required; a failed recording and a failed client start both restore the previous services; the configuration removed for good withdraws every address, deprecates the prefix on the wire and collects the lease directory; a Kavernis update that changes the generated script restarts the services without renumbering |
+| Invariants | renewals, flaps and restarts never change the desired YAML, Git history or the applied receipts; IPv4 on the WAN keeps working |
+
+A full reboot cannot happen inside one pytest run. `test_pd_reboot_vm.py` is a
+two-phase scenario that you run by hand inside the disposable guest; it checks the
+persistent golden-image sentinel instead of the per-run marker, which lives in
+`/run`:
+
+```bash
+sudo env KAVERNIS_PD_REBOOT_PHASE=prepare KAVERNIS_DISPOSABLE_NETWORKD_VM=1 \
+    pytest -q tests/integration/test_pd_reboot_vm.py
+sudo systemctl reboot
+# after the guest is back:
+sudo env KAVERNIS_PD_REBOOT_PHASE=verify KAVERNIS_DISPOSABLE_NETWORKD_VM=1 \
+    pytest -q tests/integration/test_pd_reboot_vm.py
+```
+
+It shows the enabled client starting before its WAN exists and retrying, the
+stored lease and identity surviving (a Rebind under the same DUID, not a new
+Solicit), the reconciler and radvd returning by themselves, and nothing competing
+at boot; it removes everything at the end.
+
+The pure parts of these fixtures (what the fake ISP encodes, what the capture
+decodes) are unit tested offline in `tests/unit/test_vm_helpers.py`, so a wrong
+encoding cannot make a native test pass for the wrong reason.
+
+**Status of this campaign.** The cases above are written and collected (50 tests,
+skipped outside the guest). They have **not been executed in a VM** since the
+reconciler, the unit hardening and the new scenarios were written: the
+development environment had neither KVM nor an IPv6-capable kernel. An earlier
+revision of the campaign ran 29 tests on Debian 13 (systemd 257.13, kernel
+6.12.121, 2026-12-15) and passed both original PD cases and the existing network
+tests; a full host reboot and physical ISP tests were outside it, and its reports
+are not versioned. Treat every new case as unproven until a report directory
+produced by the harness says otherwise, and record a new row in the table above
+only from that report.
 
 ## CI use and limitations
 
