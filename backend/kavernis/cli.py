@@ -120,6 +120,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
                     _print_risk_warning(risk, ["apply", "network"])
                 else:
                     _print_notices(risk)
+                    _print_advisories(risk)
             else:
                 if parsed.action == "status":
                     _print_status(service.status(desired.files))
@@ -219,6 +220,7 @@ def _print_risk_warning(
     _print_mtu_release_warnings(risk)
     _print_physical_changes(risk)
     _print_notices(risk)
+    _print_advisories(risk)
     retry = shlex.join(["kavernis", *command, "--confirm"])
     print(
         "\nWARNING: These changes may interrupt connectivity and cause a loss of "
@@ -250,6 +252,12 @@ def _report_risk(risk: NetworkApplyRisk) -> None:
     _print_notices(risk)
     _print_mtu_release_warnings(risk)
     _print_physical_changes(risk)
+    _print_advisories(risk)
+
+
+def _print_advisories(risk: NetworkApplyRisk) -> None:
+    for advisory in risk.advisories:
+        print(f"\nNOTICE: {advisory}.", file=sys.stderr)
 
 
 def _show(value: Value, missing: str = "unknown") -> str:
@@ -541,6 +549,8 @@ def _print_runtime(status: NetworkStatus) -> None:
                 print(f"    Applied .link: {item.installed_link}")
             if item.detail:
                 print(f"    .link: {item.detail}")
+            for note in item.notes:
+                print(f"    Note: {note}")
             if item.activation is LinkSettingState.PENDING_ACTIVATION:
                 print(f"    {ACTIVATION_ACTION}.")
             for setting in item.settings:

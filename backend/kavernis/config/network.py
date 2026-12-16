@@ -23,7 +23,13 @@ from kavernis.config.addressing import (
 from kavernis.config.errors import ConfigurationError
 from kavernis.config.gateways import GatewayConfig
 from kavernis.config.routes import RouteConfig
-from kavernis.models.device import MAX_BRIDGE_MTU, MAX_MTU, MIN_MTU
+from kavernis.models.device import (
+    MAX_BRIDGE_MTU,
+    MAX_MTU,
+    MAX_SPEED_MBPS,
+    MIN_MTU,
+    MIN_SPEED_MBPS,
+)
 
 Identifier = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")]
 DeviceName = Annotated[
@@ -98,19 +104,31 @@ class BaseDeviceConfig(StrictConfig):
 
 
 class EthernetConfig(StrictConfig):
+    """A forced mode is fully specified; with autonegotiation the link decides."""
+
     model_config = ConfigDict(
         json_schema_extra={
-            "if": {"anyOf": [{"required": ["speed"]}, {"required": ["duplex"]}]},
+            "if": {
+                "anyOf": [
+                    {"required": ["speed"]},
+                    {"required": ["duplex"]},
+                    {
+                        "required": ["autonegotiation"],
+                        "properties": {"autonegotiation": {"const": False}},
+                    },
+                ]
+            },
             "then": {
-                "required": ["autonegotiation"],
+                "required": ["autonegotiation", "speed", "duplex"],
                 "properties": {"autonegotiation": {"const": False}},
             },
         }
     )
     autonegotiation: ExplicitBool = Field(default_factory=lambda: None)
-    speed: Annotated[int, Field(strict=True, gt=0)] | SkipJsonSchema[None] = Field(
-        default_factory=lambda: None
-    )
+    speed: (
+        Annotated[int, Field(strict=True, ge=MIN_SPEED_MBPS, le=MAX_SPEED_MBPS)]
+        | SkipJsonSchema[None]
+    ) = Field(default_factory=lambda: None)
     duplex: Literal["half", "full"] | SkipJsonSchema[None] = Field(
         default_factory=lambda: None
     )
@@ -122,10 +140,15 @@ class EthernetConfig(StrictConfig):
 
     @model_validator(mode="after")
     def validate_forced_mode(self) -> Self:
-        if (
-            self.speed is not None or self.duplex is not None
-        ) and self.autonegotiation is not False:
+        forced = (self.speed, self.duplex)
+        if any(value is not None for value in forced) and (
+            self.autonegotiation is not False
+        ):
             raise ValueError("speed and duplex require autonegotiation: false")
+        # With autonegotiation off and a missing speed or duplex, the result
+        # depends on the driver's current link state, which Kavernis cannot know.
+        if self.autonegotiation is False and any(value is None for value in forced):
+            raise ValueError("autonegotiation: false requires both speed and duplex")
         return self
 
 

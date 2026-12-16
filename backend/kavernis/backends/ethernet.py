@@ -8,6 +8,11 @@ from pathlib import Path
 
 MAC = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}")
 _MODE = re.compile(r"(\d+)base\S*/(Half|Full)", re.IGNORECASE)
+# Twisted-pair BASE-T. IEEE 802.3 requires autonegotiation from 1000BASE-T up.
+_COPPER_MODE = re.compile(r"(\d+)baseT/(?:Half|Full)", re.IGNORECASE)
+# ethtool has no "--" separator, so a name that could be read as an option is
+# never passed to it. Linux itself would accept more characters.
+_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:+@-]{0,14}")
 
 
 def ethernet_mac(value: object) -> str | None:
@@ -34,6 +39,8 @@ class EthernetObservation:
     supported_wake_modes: str | None = None
     supports_autonegotiation: bool | None = None
     supported_modes: frozenset[tuple[int, str]] | None = None
+    # Speeds (Mb/s, at least 1000) offered only as twisted-pair BASE-T modes.
+    autoneg_only_speeds: frozenset[int] = frozenset()
 
 
 def _read(path: Path) -> str | None:
@@ -68,6 +75,17 @@ def _fields(output: str) -> dict[str, str]:
     return fields
 
 
+def _autoneg_only_speeds(modes: list[str]) -> frozenset[int]:
+    copper: dict[int, bool] = {}
+    for mode in modes:
+        if (match := _MODE.fullmatch(mode)) is not None:
+            speed = int(match[1])
+            copper[speed] = copper.get(speed, True) and bool(
+                _COPPER_MODE.fullmatch(mode)
+            )
+    return frozenset(speed for speed, only in copper.items() if only and speed >= 1000)
+
+
 def parse_ethtool(output: str, permanent: str | None = None) -> EthernetObservation:
     fields = _fields(output)
     modes = fields.get("Supported link modes", "").split()
@@ -78,6 +96,7 @@ def parse_ethtool(output: str, permanent: str | None = None) -> EthernetObservat
     ]
     return EthernetObservation(
         permanent_mac=permanent,
+        autoneg_only_speeds=_autoneg_only_speeds(modes),
         speed=_speed(fields.get("Speed")),
         duplex=_duplex(fields.get("Duplex")),
         autonegotiation={"on": True, "off": False}.get(
@@ -102,6 +121,8 @@ def observe_ethernet(
     sysfs: Path = Path("/sys/class/net"),
 ) -> EthernetObservation:
     """Treat absent tooling, driver limitations and access errors as unknown."""
+    if _NAME.fullmatch(name) is None:
+        return EthernetObservation(permanent_mac=permanent)
     device = sysfs / name
     if _read(device / "ifindex") != str(ifindex):
         return EthernetObservation()
@@ -138,4 +159,5 @@ def observe_ethernet(
         observation.supported_wake_modes,
         observation.supports_autonegotiation,
         observation.supported_modes,
+        observation.autoneg_only_speeds,
     )

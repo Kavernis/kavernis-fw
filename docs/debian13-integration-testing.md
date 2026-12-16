@@ -44,6 +44,14 @@ flags are checked where the driver and virtual PHY expose the relevant
 capabilities. Real cable and peer behavior, multi-gigabit forced modes and
 wake from a powered-down physical host require hardware testing.
 
+Native tests install into `/run/systemd/network` and, for the reboot scenario,
+`/usr/local/lib/systemd/network`, because those paths suit a disposable image.
+The production path `/etc/systemd/network` and initramfs inclusion are not
+exercised natively. The tests that confirm networkd selects a `.network` whose
+`[Match]` names `Path=` and `PermanentMACAddress=`, and ignores one naming other
+hardware, were added after the last recorded campaign and are not yet in a
+recorded result.
+
 ## Validation status
 
 Results are observations of specific campaigns, not guarantees.
@@ -55,7 +63,7 @@ Results are observations of specific campaigns, not guarantees.
 | `f89e007`, first expanded PD campaign | Debian 13, systemd-networkd 257.13, Linux 6.12.121, dhcpcd 10.1.0, radvd 2.20 | 47 passed, 3 fixture failures, 2 reboot phases deferred |
 | `53afb53`, expanded standard campaign after fixture fixes | Same Debian 13 platform, fresh disposable libvirt overlay | 50 passed, 2 reboot phases deferred |
 | `f64d8d8`, DHCPv6-PD reboot scenario | Same Debian 13 platform, real reboot of a disposable libvirt guest | Both phases passed |
-| `59e5e9f`, Ethernet and network regression campaign, 2026-12-16 | Debian 13, systemd 257.13, Linux 6.12.121+deb13-amd64, disposable libvirt overlay with e1000e | 55 standard tests passed. The 3 reboot-only cases passed in their separate phases. |
+| `59e5e9f`, Ethernet and network regression campaign, 2026-12-16 | Debian 13, systemd 257.13, Linux 6.12.121+deb13-amd64, disposable libvirt overlay with e1000e | 55 standard tests passed. The 3 reboot-only cases passed in their separate phases. The skipped count was not recorded. |
 
 The host runner verified changed boot IDs for both Ethernet and DHCPv6-PD.
 The standard e1000e tests verified 100 Mb/s forced full duplex, autonegotiation
@@ -65,7 +73,9 @@ recovery. The virtual link tests also covered a VLAN and bridge whose
 physical parent was disabled and then re-enabled.
 
 Record a new row only from a campaign's own report directory, with the tested
-revision from `reports/metadata.json`. The cases and what each one exercises
+revision from `reports/metadata.json`, and include the number of skipped tests.
+Forced-mode and magic-packet tests skip when the emulated NIC does not report
+the capability, so a passed count alone does not show that they ran. The cases and what each one exercises
 are listed in [network application safety](network-application-safety.md#observed-native-results).
 
 ## Host prerequisites

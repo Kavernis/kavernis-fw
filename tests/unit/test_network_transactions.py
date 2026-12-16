@@ -661,8 +661,8 @@ def test_confirmed_mtu_mismatch_recovers_previous_explicit_setting(
     set_mtu(state, 9000)
     inspect = state.inspector.inspect
 
-    def reject_target(timeout):
-        snapshot = inspect(timeout)
+    def reject_target(timeout, ethernet=()):
+        snapshot = inspect(timeout, ethernet)
         return replace(
             snapshot,
             links=tuple(replace(link, mtu=1500) for link in snapshot.links),

@@ -196,7 +196,7 @@ def test_virtual_mtu_retry_waits_for_dependencies_and_checks_ownership(foreign_b
     calls = []
 
     class Inspector:
-        def inspect(self, timeout):
+        def inspect(self, timeout, ethernet=()):
             vlan_mtu = 8000 if 2 in calls else 1500
             bridge_mtu = 1500 if 3 in calls else 8000
             return NetworkRuntimeSnapshot(

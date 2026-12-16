@@ -176,7 +176,8 @@ def plan_transition(
     new = {device.id: device for device in desired.devices}
 
     if previous:
-        issues = topology_issues(previous, observed)
+        retired = _absent_retirements(previous, desired, observed)
+        issues = topology_issues(_without_retired(previous, retired), observed)
         if issues:
             raise UnsupportedNetworkTransition(
                 "Applied topology does not match Linux; cannot safely plan a "
@@ -270,6 +271,60 @@ def plan_transition(
     )
 
 
+def _absent_retirements(
+    previous: NetworkModel, desired: NetworkModel, observed: NetworkRuntimeSnapshot
+) -> frozenset[str]:
+    """Physical declarations that may be dropped because their NIC is gone.
+
+    A declaration of hardware that still exists is never retired: its settings
+    are removed instead. Nothing here touches Linux; the declaration only stops
+    being managed. Devices layered on the missing NIC would also be gone, so
+    they must be dealt with first.
+    """
+    remaining = {device.id for device in desired.devices}
+    present = {link.name for link in observed.links}
+    retired = set()
+    for device in previous.devices:
+        if not isinstance(device.settings, PhysicalSettings):
+            continue
+        if device.id in remaining:
+            continue
+        if device.name in present:
+            raise UnsupportedNetworkTransition(
+                f"physical device '{device.id}' still exists as {device.name} and "
+                "cannot be retired; keep its declaration and remove its settings"
+            )
+        layered = sorted(
+            other.id
+            for other in previous.devices
+            if (
+                isinstance(other.settings, VLANSettings)
+                and other.settings.parent == device.id
+            )
+            or (
+                isinstance(other.settings, BridgeSettings)
+                and device.id in other.settings.members
+            )
+        )
+        if layered:
+            raise UnsupportedNetworkTransition(
+                f"physical device '{device.id}' is absent and cannot be retired "
+                f"while {', '.join(layered)} depend on it"
+            )
+        retired.add(device.id)
+    return frozenset(retired)
+
+
+def _without_retired(model: NetworkModel, retired: frozenset[str]) -> NetworkModel:
+    return replace(
+        model,
+        devices=tuple(item for item in model.devices if item.id not in retired),
+        interfaces=tuple(
+            item for item in model.interfaces if item.device not in retired
+        ),
+    )
+
+
 def draft_transition(
     previous: NetworkModel | None,
     desired: NetworkModel,
@@ -292,9 +347,10 @@ def draft_transition(
                 f"{before.kind.value} to {after.kind.value}"
             )
         if before is not None and isinstance(before.settings, PhysicalSettings):
-            if after is None or after.name != before.name:
+            # Retirement needs the runtime: see _absent_retirements().
+            if after is not None and after.name != before.name:
                 raise UnsupportedNetworkTransition(
-                    f"physical device '{identifier}' cannot be removed or recreated"
+                    f"physical device '{identifier}' cannot be renamed or recreated"
                 )
 
     operations = _structural_operations(old, new)

@@ -72,6 +72,7 @@
     },
     "EthernetConfig": {
       "additionalProperties": false,
+      "description": "A forced mode is fully specified; with autonegotiation the link decides.",
       "if": {
         "anyOf": [
           {
@@ -83,6 +84,16 @@
             "required": [
               "duplex"
             ]
+          },
+          {
+            "properties": {
+              "autonegotiation": {
+                "const": false
+              }
+            },
+            "required": [
+              "autonegotiation"
+            ]
           }
         ]
       },
@@ -92,7 +103,8 @@
           "type": "boolean"
         },
         "speed": {
-          "exclusiveMinimum": 0,
+          "maximum": 4294967294,
+          "minimum": 10,
           "title": "Speed",
           "type": "integer"
         },
@@ -116,7 +128,9 @@
           }
         },
         "required": [
-          "autonegotiation"
+          "autonegotiation",
+          "speed",
+          "duplex"
         ]
       },
       "title": "EthernetConfig",

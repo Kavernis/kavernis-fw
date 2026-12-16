@@ -1,26 +1,23 @@
-import subprocess
 from dataclasses import replace
 
 import pytest
-import yaml
-from kavernis.backends import ethernet, network_links, networkd
+from kavernis.backends import ethernet, networkd
 from kavernis.backends.ethernet import EthernetObservation
 from kavernis.backends.network_links import EthernetIdentity, recorded_links
 from kavernis.backends.network_runtime import (
     NetworkRuntimeSnapshot,
-    RuntimeLink,
     RuntimeVerificationError,
     parse_snapshot,
 )
 from kavernis.core.network import NetworkStatusKind, load_network, plan_network
 from kavernis.core.network_risk import NetworkRiskAcknowledgementRequired
-from network_helpers import desired, physical, service, write_desired
+from network_helpers import desired, physical
+from physical_host import status, write_settings
 from pydantic import ValidationError
 
 PERMANENT = "52:54:00:11:22:33"
 CUSTOM = "02:11:22:33:44:55"
 PATH = "pci-0000:01:00.0"
-STOCK = "/usr/lib/systemd/network/99-default.link"
 
 
 @pytest.mark.parametrize(
@@ -197,79 +194,6 @@ def test_ethtool_parses_fields_and_degrades_on_permission_or_missing_sysfs(
     )
 
 
-class PhysicalHost:
-    def __init__(self, state):
-        self.state = state
-        self.mac = PERMANENT
-        self.permanent = PERMANENT
-        self.selected = STOCK
-        self.missing = False
-
-    def inspect(self, timeout):
-        if self.missing:
-            return NetworkRuntimeSnapshot(())
-        directory = self.state.paths.networkd_path
-        config = directory / "10-kavernis-lan-nic.network"
-        content = config.read_text() if config.exists() else ""
-        up = "ActivationPolicy=always-down" not in content
-        addresses = frozenset(
-            line.removeprefix("Address=")
-            for line in content.splitlines()
-            if line.startswith("Address=")
-        )
-        return NetworkRuntimeSnapshot(
-            (
-                RuntimeLink(
-                    "eth1",
-                    ifindex=5,
-                    path=PATH,
-                    ethernet_device=True,
-                    ethernet=EthernetObservation(permanent_mac=self.permanent),
-                    link_file=self.selected,
-                    mac_address=self.mac,
-                    admin_up=up,
-                    carrier=up,
-                    network_file=str(config),
-                    setup_state="configured",
-                    addresses=addresses,
-                    configured_static_addresses=addresses,
-                ),
-            )
-        )
-
-
-@pytest.fixture
-def physical_host(tmp_path, monkeypatch):
-    monkeypatch.setattr(network_links, "_SYSTEM_DIRECTORIES", ())
-    state = service(tmp_path)
-    write_desired(state.paths.devices_path.parent)
-    host = PhysicalHost(state)
-    state.inspector = host
-    calls = []
-
-    def reload(_, *, check):
-        calls.append(check)
-        return subprocess.CompletedProcess(["networkctl", "reload"], 0, "", "")
-
-    monkeypatch.setattr(networkd.NativeNetworkdOperations, "reload", reload)
-    return state, host, calls
-
-
-def write_settings(state, **settings):
-    state.paths.devices_path.write_text(
-        yaml.safe_dump(
-            {
-                "version": 2,
-                "devices": [physical("lan-nic", "eth1") | settings],
-            }
-        )
-    )
-
-
-def status(state):
-    return state.status(load_network(state.paths).files)
-
-
 def test_physical_transaction_pending_drift_rollback_and_release(physical_host):
     state, host, calls = physical_host
     state.apply(confirmed=True)
@@ -349,8 +273,8 @@ def test_known_unsupported_mode_is_refused_before_mutation(physical_host, monkey
     state, host, calls = physical_host
     inspect = host.inspect
 
-    def with_capabilities(timeout):
-        (link,) = inspect(timeout).links
+    def with_capabilities(timeout, ethernet=()):
+        (link,) = inspect(timeout, ethernet).links
         return NetworkRuntimeSnapshot(
             (
                 replace(

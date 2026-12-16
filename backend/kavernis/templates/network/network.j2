@@ -1,6 +1,8 @@
 [Match]
 Name={{ device }}
-
+{% if path is not none %}Path={{ path }}
+PermanentMACAddress={{ permanent_mac }}
+{% endif %}
 {% if mtu is not none or activation_policy is not none %}[Link]
 {% if mtu is not none %}MTUBytes={{ mtu }}
 {% endif %}{% if activation_policy is not none %}ActivationPolicy={{ activation_policy }}

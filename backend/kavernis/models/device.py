@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Literal
 
+# Ethernet link speeds start at 10 Mb/s, and the kernel reports speed as an
+# unsigned 32-bit Mb/s value whose maximum means "unknown".
+MIN_SPEED_MBPS = 10
+MAX_SPEED_MBPS = 2**32 - 2
+
 # Linux Ethernet minimum and signed net_device MTU limit. Individual drivers
 # and virtual device types may expose narrower limits.
 MIN_MTU = 68

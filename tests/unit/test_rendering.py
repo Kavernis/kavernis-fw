@@ -12,6 +12,8 @@ def test_network_template_renders_resolved_context() -> None:
         "network/network.j2",
         {
             "device": "eth1",
+            "path": None,
+            "permanent_mac": None,
             "mtu": None,
             "activation_policy": None,
             "addresses": ("192.0.2.1/24",),
@@ -30,6 +32,35 @@ def test_network_template_renders_resolved_context() -> None:
     assert content == (
         "[Match]\nName=eth1\n\n[Network]\nKeepConfiguration=yes\n"
         "Address=192.0.2.1/24\nIPv6AcceptRA=no\n"
+    )
+
+
+def test_network_template_binds_hardware_identity_to_the_match() -> None:
+    content = render_template(
+        "network/network.j2",
+        {
+            "device": "eth1",
+            "path": "pci-0000:01:00.0",
+            "permanent_mac": "52:54:00:11:22:33",
+            "mtu": None,
+            "activation_policy": "always-down",
+            "addresses": (),
+            "dhcp": None,
+            "dhcp_v4": None,
+            "ipv6_accept_ra": None,
+            "pd_upstream": False,
+            "pd_link": False,
+            "link_local_addressing": None,
+            "vlans": (),
+            "bridge": None,
+            "routes": (),
+        },
+    )
+
+    assert content == (
+        "[Match]\nName=eth1\nPath=pci-0000:01:00.0\n"
+        "PermanentMACAddress=52:54:00:11:22:33\n\n"
+        "[Link]\nActivationPolicy=always-down\n\n[Network]\nKeepConfiguration=yes\n"
     )
 
 

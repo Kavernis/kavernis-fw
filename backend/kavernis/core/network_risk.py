@@ -36,6 +36,8 @@ class NetworkApplyRisk:
     mtu_changes: tuple[MtuChange, ...] = ()
     notices: tuple[NetworkNotice, ...] = ()
     physical_changes: tuple[PhysicalChange, ...] = ()
+    # Statements about the target that could not be verified. Never blocking.
+    advisories: tuple[str, ...] = ()
 
     @property
     def requires_confirmation(self) -> bool:
@@ -63,6 +65,7 @@ def assess_apply_risk(
     drift: tuple[ArtifactDrift, ...],
     notices: tuple[NetworkNotice, ...] = (),
     is_service: Callable[[str], bool] = lambda _: False,
+    advisories: tuple[str, ...] = (),
 ) -> NetworkApplyRisk:
     """Flag any native content change, structural operation, or drift repair.
 
@@ -86,4 +89,5 @@ def assess_apply_risk(
         transition.mtu_changes,
         notices,
         transition.physical_changes,
+        advisories,
     )

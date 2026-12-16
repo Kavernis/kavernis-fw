@@ -8,7 +8,7 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from ipaddress import ip_address, ip_interface, ip_network
 from math import isfinite
@@ -72,7 +72,8 @@ class RuntimeLink:
     path: str | None = None
     ethernet_device: bool = False
     link_file: str | None = None
-    link_dropins: tuple[str, ...] = ()
+    # None: networkd reported a value this parser does not understand.
+    link_dropins: tuple[str, ...] | None = ()
     ethernet: EthernetObservation = EthernetObservation()
     statistics: LinkStatistics = LinkStatistics()
 
@@ -124,16 +125,26 @@ class NetworkRuntimeSnapshot:
 
 
 class NetworkRuntimeInspector(Protocol):
-    def inspect(self, timeout: float) -> NetworkRuntimeSnapshot:
-        """Return observations within the supplied total command budget."""
+    def inspect(
+        self, timeout: float, ethernet: Collection[str] = ()
+    ) -> NetworkRuntimeSnapshot:
+        """Return observations within the supplied total command budget.
+
+        Querying a NIC's driver with ethtool costs one subprocess per device, so
+        it is limited to the named links. Other links keep their kernel and
+        networkd observations with unknown Ethernet details.
+        """
         ...
 
 
 class LinuxNetworkRuntimeInspector:
     """Use iproute2 JSON and networkd's JSON status (systemd 257 baseline)."""
 
-    def inspect(self, timeout: float) -> NetworkRuntimeSnapshot:
+    def inspect(
+        self, timeout: float, ethernet: Collection[str] = ()
+    ) -> NetworkRuntimeSnapshot:
         deadline = time.monotonic() + timeout
+        queried = frozenset(ethernet)
 
         def query(arguments: list[str]) -> Any:
             remaining = deadline - time.monotonic()
@@ -159,7 +170,8 @@ class LinuxNetworkRuntimeInspector:
             for link in snapshot.links:
                 remaining = deadline - time.monotonic()
                 if (
-                    link.ethernet_device
+                    link.name in queried
+                    and link.ethernet_device
                     and link.ifindex is not None
                     and remaining > 0.05
                 ):
@@ -185,6 +197,26 @@ class LinuxNetworkRuntimeInspector:
             raise RuntimeVerificationError(
                 f"cannot inspect Linux/networkd runtime: {error}"
             ) from error
+
+
+def _carrier(flags: Any) -> bool | None:
+    """The kernel reports LOWER_UP only for administratively UP interfaces."""
+    if not isinstance(flags, list) or "UP" not in flags:
+        return None
+    return "LOWER_UP" in flags
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _texts(value: Any) -> tuple[str, ...] | None:
+    """An absent key means no entries; any other shape is not understood."""
+    if value is None:
+        return ()
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(value)
+    return None
 
 
 def parse_snapshot(
@@ -238,7 +270,7 @@ def parse_snapshot(
                 master=item.get("master"),
                 stp=bool(data["stp_state"]) if "stp_state" in data else None,
                 addresses=assigned.get(item["ifindex"], frozenset()),
-                carrier="LOWER_UP" in flags if flags is not None else None,
+                carrier=_carrier(flags),
                 bridge_forward_delay=data["forward_delay"] / os.sysconf("SC_CLK_TCK")
                 if info.get("info_kind") == "bridge" and "forward_delay" in data
                 else None,
@@ -265,8 +297,8 @@ def parse_snapshot(
                     and info.get("info_kind") is None
                     and network.get("Type") == "ether"
                 ),
-                link_file=network.get("LinkFile"),
-                link_dropins=tuple(network.get("LinkFileDropins", [])),
+                link_file=_text(network.get("LinkFile")),
+                link_dropins=_texts(network.get("LinkFileDropins")),
                 ethernet=EthernetObservation(
                     permanent_mac=(
                         ethernet_mac(item.get("permaddr"))
@@ -528,10 +560,20 @@ def convergence_issues(
         if link is None:
             continue
         before = old_settings.get(device.id)
-        if isinstance(device.settings, PhysicalSettings) and (
-            device.settings.enabled is not None
-            or isinstance(before, PhysicalSettings)
-            and before.enabled is False
+        # Administrative state is verified where this transaction changes it.
+        # A hand-edited state elsewhere stays visible in status instead of
+        # blocking an unrelated change.
+        if (
+            isinstance(device.settings, PhysicalSettings)
+            and (
+                device.settings.enabled is not None
+                or isinstance(before, PhysicalSettings)
+                and before.enabled is False
+            )
+            and (
+                not isinstance(before, PhysicalSettings)
+                or before.enabled != device.settings.enabled
+            )
         ):
             expected_up = device.settings.enabled is not False
             if link.admin_up is not expected_up:

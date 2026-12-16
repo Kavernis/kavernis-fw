@@ -83,6 +83,12 @@ def write(state, name, **settings):
     state.paths.interfaces_path.write_text("version: 2\ninterfaces: []\n")
 
 
+def detailed(state, nic):
+    """Driver capabilities cost a subprocess per NIC, so they are requested."""
+    snapshot = state.inspector.inspect(10, ethernet=[nic.name])
+    return next(link for link in snapshot.links if link.name == nic.name)
+
+
 def report(state):
     return state.status(load_network(state.paths).files)
 
@@ -122,12 +128,40 @@ def dedicated_nic(tmp_path):
         clean(state, nic.name)
 
 
+@pytest.fixture
+def production_nic(tmp_path):
+    """The default production directory, which the other tests avoid."""
+    state, nic = setup(tmp_path, Path("/etc/systemd/network"))
+    assert not list(state.paths.networkd_path.glob("10-kavernis-*"))
+    try:
+        yield state, nic
+    finally:
+        clean(state, nic.name)
+
+
+def test_policy_in_the_production_directory_is_selected_by_udev(production_nic):
+    state, nic = production_nic
+    write(state, nic.name, enabled=False, mac_address=CUSTOM)
+    state.apply(confirmed=True)
+    reinitialize_udev(nic.name)
+    active = observed(state)
+    assert active.link_file.startswith("/etc/systemd/network/10-kavernis-")
+    assert active.mac_address == CUSTOM and active.admin_up is False
+    assert report(state).kind is NetworkStatusKind.IN_SYNC
+
+
 def test_ethernet_selection_activation_and_release(dedicated_nic):
     state, nic = dedicated_nic
     write(state, nic.name, enabled=True)
     state.apply(confirmed=True)
     enabled_revision = report(state).applied_revision
     assert observed(state).admin_up is True
+    # networkd 257 selected the file whose [Match] names the hardware.
+    network = state.paths.networkd_path / f"10-kavernis-{FIXTURE}.network"
+    assert network.read_text().startswith(
+        f"[Match]\nName={nic.name}\nPath={nic.path}\nPermanentMACAddress={PERMANENT}\n"
+    )
+    assert observed(state).network_file == str(network)
     # Administrative activation completes before the emulated PHY negotiates.
     deadline = time.monotonic() + 8
     active = observed(state)
@@ -144,7 +178,8 @@ def test_ethernet_selection_activation_and_release(dedicated_nic):
     candidate = state.apply(confirmed=True)
     filename = next(item for item in candidate.files if item.endswith(".link"))
     active = observed(state)
-    assert active.admin_up is False and active.carrier is False
+    # The kernel reports no carrier for an administratively down interface.
+    assert active.admin_up is False and active.carrier is None
     assert active.kernel_operstate == "DOWN"
     assert active.mac_address == PERMANENT
     assert active.ethernet.permanent_mac == PERMANENT
@@ -163,6 +198,25 @@ def test_ethernet_selection_activation_and_release(dedicated_nic):
     assert observed(state).mac_address == CUSTOM
     assert observed(state).admin_up is True
     assert report(state).kind is NetworkStatusKind.LINK_ACTIVATION_PENDING
+
+
+def test_network_policy_for_other_hardware_is_not_selected(dedicated_nic):
+    state, nic = dedicated_nic
+    write(state, nic.name, enabled=True)
+    state.apply(confirmed=True)
+    network = state.paths.networkd_path / f"10-kavernis-{FIXTURE}.network"
+    other = network.read_text().replace(
+        f"PermanentMACAddress={PERMANENT}", "PermanentMACAddress=52:54:00:99:99:99"
+    )
+    network.write_text(other)
+    command("networkctl", "reload")
+    deadline = time.monotonic() + 8
+    while observed(state).network_file == str(network) and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.1)
+    # Name alone no longer selects the policy: another NIC cannot receive it.
+    assert observed(state).network_file != str(network)
 
 
 def test_networkd_failure_preserves_ethernet_baseline(dedicated_nic, monkeypatch):
@@ -191,7 +245,7 @@ def test_networkd_failure_preserves_ethernet_baseline(dedicated_nic, monkeypatch
 
 def test_forced_mode_and_wake_disable_when_emulated(dedicated_nic):
     state, nic = dedicated_nic
-    capabilities = nic.ethernet
+    capabilities = detailed(state, nic).ethernet
     if (
         capabilities.supported_modes is None
         or (100, "full") not in capabilities.supported_modes
@@ -230,7 +284,7 @@ def test_forced_mode_and_wake_disable_when_emulated(dedicated_nic):
 
 def test_magic_packet_policy_when_emulated(dedicated_nic):
     state, nic = dedicated_nic
-    supported = nic.ethernet.supported_wake_modes
+    supported = detailed(state, nic).ethernet.supported_wake_modes
     if supported is None or "g" not in supported:
         pytest.skip("e1000e does not expose magic-packet support on this virtual NIC")
     write(state, nic.name, enabled=False, ethernet={"wake_on_lan": True})

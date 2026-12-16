@@ -152,11 +152,11 @@ Physical Ethernet devices accept these optional v2 fields:
 
 | Field | Explicit value | When omitted |
 | --- | --- | --- |
-| `mac_address` | Colon-delimited unicast MAC, canonicalized to lowercase. Zero, multicast and broadcast addresses are rejected. | Operating MAC is unmanaged. |
+| `mac_address` | Colon-delimited unicast MAC, canonicalized to lowercase, unique among devices and not used by another NIC. Zero, multicast and broadcast addresses are rejected. | Operating MAC is unmanaged. |
 | `enabled` | `false` keeps the kernel interface administratively down. `true` brings it up on networkd reconfiguration. | Normal networkd activation. |
-| `ethernet.autonegotiation` | Boolean. Forced speed or duplex requires an explicit `false`. | Driver controls negotiation. |
-| `ethernet.speed` | Positive integer in Mbit/s. | No explicit speed target. |
-| `ethernet.duplex` | `half` or `full`. | No explicit duplex target. |
+| `ethernet.autonegotiation` | Boolean. `false` is a forced mode and requires both `speed` and `duplex`. | Driver controls negotiation. |
+| `ethernet.speed` | Integer in Mbit/s, 10 to 4294967294. Requires `autonegotiation: false` and `duplex`. | No explicit speed target. |
+| `ethernet.duplex` | `half` or `full`. Requires `autonegotiation: false` and `speed`. | No explicit duplex target. |
 | `ethernet.wake_on_lan` | `true` selects magic-packet wake. `false` disables wake triggers. | Wake policy is unmanaged. |
 
 Use the [physical Ethernet example](configs/examples/physical-ethernet/network)
@@ -164,6 +164,11 @@ as a starting point. Select a forced mode supported by the NIC, driver and
 peer. Many multi-gigabit copper modes depend on autonegotiation. Additions,
 changes and removals require `--confirm`. Disabling an uplink can immediately
 disconnect associated VLANs, bridges, logical interfaces and DHCPv6-PD.
+
+Native policy for `enabled`, `mac_address` and `ethernet` is bound to the NIC's
+udev path and permanent MAC, so a different NIC at the same kernel name never
+receives it. To replace a NIC, remove these settings, apply, then declare them
+again; see [replacing a NIC](docs/network-application-safety.md#replacing-a-nic).
 
 MAC and Ethernet settings are installed as udev `.link` policy. Schedule a
 reboot or controlled device reinitialization to activate them, then check

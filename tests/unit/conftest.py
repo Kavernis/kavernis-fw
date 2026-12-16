@@ -206,3 +206,5 @@ class ScriptSandbox:
 def script_sandbox(tmp_path: Path) -> ScriptSandbox:
     """The only way a unit test may execute a repository shell script."""
     return ScriptSandbox(tmp_path / "sandbox")
+
+from physical_host import physical_host  # noqa: E402,F401

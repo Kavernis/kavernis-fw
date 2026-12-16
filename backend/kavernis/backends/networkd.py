@@ -18,7 +18,10 @@ from typing import Any, Protocol
 
 from kavernis.backends.network_links import (
     LINK_FILENAME,
+    MAC_PATTERN,
+    PATH_PATTERN,
     EthernetIdentity,
+    binds_hardware,
     check_link_ownership,
     recorded_links,
     render_link,
@@ -654,6 +657,8 @@ class NetworkTemplateContext:
     """Fully resolved values needed to render one systemd-networkd file."""
 
     device: str
+    path: str | None
+    permanent_mac: str | None
     mtu: int | None
     activation_policy: str | None
     addresses: tuple[str, ...]
@@ -751,11 +756,15 @@ def generate(
         stem = f"10-kavernis-{device.id}"
         settings = device.settings
         activation_policy = None
+        identity = None
         if isinstance(settings, PhysicalSettings):
             if settings.enabled is not None:
                 activation_policy = "up" if settings.enabled else "always-down"
-            if settings.manages_link:
+            if binds_hardware(settings):
+                # Hardware policy names the NIC itself. Only a link that is not
+                # Ethernet hardware, such as veth, is matched by its name alone.
                 identity = (ethernet_identities or {}).get(device.id)
+            if settings.manages_link:
                 if identity is None:
                     raise NetworkdValidationError(
                         f"{device.name}: missing Ethernet identity"
@@ -770,6 +779,7 @@ def generate(
             tuple(routes[interface.id]) if interface else (),
             mtu=device.mtu,
             activation_policy=activation_policy,
+            identity=identity,
         )
         if isinstance(device.settings, VLANSettings):
             files[f"{stem}.netdev"] = render_template(
@@ -870,10 +880,19 @@ def apply(
     lifecycle = NativeLifecycleProgress()
     try:
         directory.mkdir(parents=True, exist_ok=True)
+        stale = sorted(set(previous) - set(candidate.files))
+        # A superseded Ethernet generation goes first. An interruption may then
+        # leave a NIC without Kavernis policy, which drift reports and the stock
+        # policy tolerates, but never two competing generations for one NIC.
+        for filename in stale:
+            if LINK_FILENAME.fullmatch(filename):
+                (directory / filename).unlink()
+        _sync_directory(directory)
         for filename, content in desired.items():
             _install_artifact(directory / filename, content, previous.get(filename))
-        for filename in sorted(set(previous) - set(candidate.files)):
-            (directory / filename).unlink()
+        for filename in stale:
+            if not LINK_FILENAME.fullmatch(filename):
+                (directory / filename).unlink()
         _sync_directory(directory)
         if transition_plan is not None and transition_plan.has_structural_operations:
             if model is None:
@@ -1119,7 +1138,8 @@ def _restore(directory: Path, previous: Mapping[str, bytes], refresh: set[str]) 
 def _validate_network(filename: str, content: str) -> None:
     """Accept only the constrained syntax emitted by the packaged template."""
     pattern = (
-        r"\[Match\]\nName=[A-Za-z0-9_.:-]+\n\n"
+        r"\[Match\]\nName=[A-Za-z0-9_.:-]+\n"
+        rf"(?:Path={PATH_PATTERN}\nPermanentMACAddress={MAC_PATTERN}\n)?\n"
         r"(?:\[Link\]\n(?:MTUBytes=[0-9]+\n)?"
         r"(?:ActivationPolicy=(?:up|always-down)\n)?\n)?\[Network\]\n"
         r"(?:KeepConfiguration=yes\n)?"
@@ -1188,6 +1208,7 @@ def _render_network(
     *,
     mtu: int | None = None,
     activation_policy: str | None = None,
+    identity: EthernetIdentity | None = None,
 ) -> str:
     """Resolve network intent into the limited context used by the template."""
     addresses = tuple(
@@ -1239,6 +1260,8 @@ def _render_network(
 
     context = NetworkTemplateContext(
         device=device_name,
+        path=identity.path if identity else None,
+        permanent_mac=identity.permanent_mac if identity else None,
         mtu=mtu,
         activation_policy=activation_policy,
         addresses=addresses,

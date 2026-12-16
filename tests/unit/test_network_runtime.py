@@ -93,7 +93,7 @@ class FixedInspector:
         self.value = value
         self.calls = 0
 
-    def inspect(self, timeout):
+    def inspect(self, timeout, ethernet=()):
         assert timeout > 0
         self.calls += 1
         return self.value
@@ -272,7 +272,7 @@ def test_polling_can_converge_before_deadline():
     class Inspector:
         calls = 0
 
-        def inspect(self, timeout):
+        def inspect(self, timeout, ethernet=()):
             self.calls += 1
             return NetworkRuntimeSnapshot(()) if self.calls == 1 else snapshot()
 
@@ -567,7 +567,7 @@ def test_stp_wait_finishes_when_the_verified_static_state_arrives(setup_state):
     )
 
     class Inspector:
-        def inspect(self, timeout):
+        def inspect(self, timeout, ethernet=()):
             if now[0] < 15:
                 return listening
             if now[0] < 30:
