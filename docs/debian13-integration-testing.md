@@ -33,10 +33,11 @@ Assertions inspect `ip` JSON, `ip -d`,
 `networkctl`, and the Kavernis runtime inspector, rather than treating
 generated files as proof of activation.
 
-The host wrapper adds a dedicated emulated PCIe e1000e adapter on a separate
-QEMU user-mode network. Ethernet tests identify it by its permanent MAC and
-driver, verify that it carries no default route and leave the virtio
-management NIC alone. They check administrative state, carrier, kernel
+The host wrapper adds two emulated PCIe e1000e adapters on separate QEMU
+user-mode networks. The second starts disconnected. Ethernet tests identify
+each by its permanent MAC and driver, and check that neither carries the
+default route. The virtio adapter carries management SSH. Ethernet tests
+check administrative state, carrier, kernel
 operstate, counters, runtime MAC and permanent MAC, udev selection, release,
 and recovery after an injected post-activation failure. Only the dedicated
 downed test NIC receives a scoped udev add event. Forced modes and Wake-on-LAN
@@ -44,13 +45,11 @@ flags are checked where the driver and virtual PHY expose the relevant
 capabilities. Real cable and peer behavior, multi-gigabit forced modes and
 wake from a powered-down physical host require hardware testing.
 
-Native tests install into `/run/systemd/network` and, for the reboot scenario,
-`/usr/local/lib/systemd/network`, because those paths suit a disposable image.
-The production path `/etc/systemd/network` and initramfs inclusion are not
-exercised natively. The tests that confirm networkd selects a `.network` whose
-`[Match]` names `Path=` and `PermanentMACAddress=`, and ignores one naming other
-hardware, were added after the last recorded campaign and are not yet in a
-recorded result.
+The general networkd tests install into `/run/systemd/network` and the PD
+reboot scenario uses `/usr/local/lib/systemd/network`. Ethernet identity,
+ownership, and reboot tests also use the production path
+`/etc/systemd/network` inside the disposable guest. Initramfs inclusion
+requires a separate boot-image test.
 
 ## Validation status
 
@@ -122,7 +121,7 @@ after reboot.
 
 The preparation script requires a Debian 13 VM, root, and explicit
 acknowledgement. It installs the Python/test/networkd dependencies,
-creates `/etc/systemd/network/10-kavernis-management.network` with DHCP and RA,
+creates `/etc/systemd/network/10-vm-management.network` with DHCP and RA,
 enables `systemd-networkd` and `systemd-resolved` before disabling active
 NetworkManager and ifupdown services. It saves existing ifupdown definitions
 and persistent networkd files under `/var/lib/kavernis/golden-image-network-backup/`
@@ -144,7 +143,7 @@ cat /var/lib/kavernis/golden-image-network-verify.json
 
 The post-boot service creates the last file only after a reboot-time networkd
 check. Confirm the management interface is selected by
-`/etc/systemd/network/10-kavernis-management.network`, has DHCP/default-route
+`/etc/systemd/network/10-vm-management.network`, has DHCP/default-route
 connectivity and DNS resolution (`getent hosts deb.debian.org`); neither
 NetworkManager nor `networking.service` may be active. Remove any test-specific
 VLAN/bridge devices before taking the qcow2 snapshot. The image contains the
@@ -253,9 +252,11 @@ sudo scripts/test-network-vm.sh \
 It requires Debian 13, VM detection, the golden-image sentinel, active
 networkd, a separate cloud-init-recorded management interface/default route,
 and a clean guest without fixture links or Kavernis artifacts. For Ethernet,
-provision a separate e1000e adapter with permanent MAC `52:54:00:4b:56:01`
-on its own QEMU user-mode network. The active kernel needs the e1000e driver,
-and the guest needs `ethtool` and the Python test dependencies.
+provision two e1000e adapters on separate QEMU user-mode networks. Use
+`52:54:00:4b:56:01` for the connected adapter and `52:54:00:4b:56:02` for the
+disconnected one. The active kernel needs the e1000e driver. The guest needs
+`ethtool` and the Python test dependencies. Rebuild older golden images
+that still use the reserved `10-kavernis-management.network` basename.
 
 ## DHCPv6-PD campaign
 

@@ -215,6 +215,7 @@ virt-install --connect "$libvirt_uri" --name "$domain" --memory 2048 --vcpus 2 -
     --disk "path=$overlay,format=qcow2,bus=virtio" --disk "path=$seed,device=cdrom" \
     --network "network=$libvirt_network,model=virtio" \
     --network "type=user,model=e1000e,mac=52:54:00:4b:56:01" \
+    --network "type=user,model=e1000e,mac=52:54:00:4b:56:02,link.state=down" \
     --os-variant debian13 --graphics none \
     --noautoconsole >>"$host_log" 2>&1 || die "VM provisioning/startup failed"
 domain_created=true
@@ -282,6 +283,9 @@ run_reboot_scenario() {
             >"$destination/$phase.log" 2>&1 || outcome=$?
         timeout "$ssh_timeout" "${SCP[@]}" "$guest:$remote_dir/$scenario-$phase.xml" \
             "$destination/$phase.xml" >>"$host_log" 2>&1 || { ((outcome != 0)) || outcome=71; }
+        timeout "$ssh_timeout" "${SSH[@]}" "$guest" \
+            "$guard && sudo -n journalctl -b --no-pager -u systemd-networkd.service -u systemd-udevd.service -u kavernis-dhcpv6-pd.service -u kavernis-dhcpv6-pd-reconciler.service -u kavernis-dhcpv6-pd-ra.service" \
+            >"$destination/$phase-journal.log" 2>>"$host_log" || { ((outcome != 0)) || outcome=71; }
         ((outcome == 0)) || return "$outcome"
         if [[ $phase == prepare ]]; then
             owns_domain || return 70
