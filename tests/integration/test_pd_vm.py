@@ -181,7 +181,8 @@ def test_single_64_pd_renew_renumber_and_expire(pd_vm, tmp_path):
     network = "2001:db8:20:"
     wait_for(lambda: status(state) and status(state).state == "bound")
     wait_for(lambda: any(ip.startswith(network) for ip in addresses("vlan10", CLIENT)))
-    assert status(state).ra.startswith("configured and loaded")
+    # Prefix readiness and a default-router advertisement converge separately.
+    wait_for(lambda: status(state).ra.startswith("configured and loaded"))
     ipv4 = wait_for(
         lambda: next((ip for ip in addresses(WAN) if ip.startswith("192.0.2.")), None)
     )
