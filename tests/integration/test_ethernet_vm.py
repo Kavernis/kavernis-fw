@@ -128,6 +128,12 @@ def clean(state, name, device_id=FIXTURE, permanent=PERMANENT):
     for path in directory.glob(f"10-kavernis-{device_id}-*.link"):
         path.unlink()
     command("networkctl", "reload")
+    (fixture,) = [
+        item
+        for item in state.inspector.inspect(10).links
+        if item.ethernet.permanent_mac == permanent
+    ]
+    assert fixture.name == name, f"fixture name was not restored: {fixture.name}"
     command("ip", "link", "set", name, "down")
     reinitialize_udev(name)
     command("ip", "link", "set", name, "address", permanent)
@@ -325,6 +331,22 @@ def test_replacement_refusal_then_release_and_missing_nic_retirement(production_
             assert observed(state).mac_address == SPARE_MAC
         finally:
             command("ip", "link", "set", nic.name, "down")
+            (replacement,) = json.loads(
+                command("ip", "-j", "link", "show", "dev", nic.name).stdout
+            )
+            # A second udev add can now record the predictable PCI name as an
+            # alternative. Release that name on this fixture before restoring it.
+            if spare.name in replacement.get("altnames", []):
+                command(
+                    "ip",
+                    "link",
+                    "property",
+                    "del",
+                    "dev",
+                    nic.name,
+                    "altname",
+                    spare.name,
+                )
             command("ip", "link", "set", nic.name, "name", spare.name)
         write(state, spare.name)
         desired = yaml.safe_load(state.paths.devices_path.read_text())
