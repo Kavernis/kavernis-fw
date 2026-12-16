@@ -55,6 +55,14 @@ Results are observations of specific campaigns, not guarantees.
 | `f89e007`, first expanded PD campaign | Debian 13, systemd-networkd 257.13, Linux 6.12.121, dhcpcd 10.1.0, radvd 2.20 | 47 passed, 3 fixture failures, 2 reboot phases deferred |
 | `53afb53`, expanded standard campaign after fixture fixes | Same Debian 13 platform, fresh disposable libvirt overlay | 50 passed, 2 reboot phases deferred |
 | `f64d8d8`, DHCPv6-PD reboot scenario | Same Debian 13 platform, real reboot of a disposable libvirt guest | Both phases passed |
+| `59e5e9f`, Ethernet and network regression campaign, 2026-12-16 | Debian 13, systemd 257.13, Linux 6.12.121+deb13-amd64, disposable libvirt overlay with e1000e | 55 standard tests passed. The 3 reboot-only cases passed in their separate phases. |
+
+The host runner verified changed boot IDs for both Ethernet and DHCPv6-PD.
+The standard e1000e tests verified 100 Mb/s forced full duplex, autonegotiation
+observation, Wake-on-LAN off and magic-packet flags, permanent and effective
+MAC distinction, administrative activation, property release and failure
+recovery. The virtual link tests also covered a VLAN and bridge whose
+physical parent was disabled and then re-enabled.
 
 Record a new row only from a campaign's own report directory, with the tested
 revision from `reports/metadata.json`. The cases and what each one exercises
@@ -102,9 +110,8 @@ Set the full kernel as the golden image's default if the cloud image boots a
 cloud kernel without that driver. Verify `modinfo e1000e` on the active kernel
 after reboot.
 
-The preparation script
-refuses non-VMs, non-Debian-13 systems, non-root callers, and omission of the
-explicit acknowledgement. It installs the Python/test/networkd dependencies,
+The preparation script requires a Debian 13 VM, root, and explicit
+acknowledgement. It installs the Python/test/networkd dependencies,
 creates `/etc/systemd/network/10-kavernis-management.network` with DHCP and RA,
 enables `systemd-networkd` and `systemd-resolved` before disabling active
 NetworkManager and ifupdown services. It saves existing ifupdown definitions
@@ -235,9 +242,10 @@ sudo scripts/test-network-vm.sh \
 
 It requires Debian 13, VM detection, the golden-image sentinel, active
 networkd, a separate cloud-init-recorded management interface/default route,
-no pre-existing fixture links, no existing Kavernis artifacts, and all Python
-dependencies before it creates the marker file. It must not be used to bypass
-the existing test guards.
+and a clean guest without fixture links or Kavernis artifacts. For Ethernet,
+provision a separate e1000e adapter with permanent MAC `52:54:00:4b:56:01`
+on its own QEMU user-mode network. The active kernel needs the e1000e driver,
+and the guest needs `ethtool` and the Python test dependencies.
 
 ## DHCPv6-PD campaign
 
