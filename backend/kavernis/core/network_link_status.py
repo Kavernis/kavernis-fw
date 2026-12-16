@@ -5,7 +5,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from kavernis.backends.network_links import LINK_FILENAME, EthernetIdentity
+from kavernis.backends.network_links import (
+    LINK_FILENAME,
+    STOCK_LINK_PATHS,
+    EthernetIdentity,
+)
 from kavernis.backends.network_runtime import NetworkRuntimeSnapshot, RuntimeLink
 from kavernis.core.network_transition import physical_properties
 from kavernis.models.device import DeviceKind, PhysicalSettings
@@ -98,10 +102,9 @@ def _activation(
     if not link.link_file:
         return LinkSettingState.UNKNOWN, "selected .link unavailable"
     selected = Path(link.link_file)
-    if selected in {
-        Path("/usr/lib/systemd/network/99-default.link"),
-        Path("/lib/systemd/network/99-default.link"),
-    } or (selected.parent == directory and LINK_FILENAME.fullmatch(selected.name)):
+    if str(selected) in STOCK_LINK_PATHS or (
+        selected.parent == directory and LINK_FILENAME.fullmatch(selected.name)
+    ):
         return (
             LinkSettingState.PENDING_ACTIVATION,
             "udev has yet to select the installed .link",

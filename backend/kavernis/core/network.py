@@ -323,9 +323,7 @@ class NetworkStateService:
                     )
             raise
 
-    def _applied_artifacts(
-        self, applied: AppliedDomainState, *, persist: bool = False
-    ) -> Mapping[str, bytes]:
+    def _applied_artifacts(self, applied: AppliedDomainState) -> Mapping[str, bytes]:
         """The exact bytes recorded as applied, never a regeneration of them.
 
         Rows written before schema 3 stored hashes only. Those bytes are adopted
@@ -349,24 +347,23 @@ class NetworkStateService:
                 "stored and no longer match the host; reconcile the installation "
                 "in a controlled maintenance environment"
             )
-        if persist:
-            self.store.adopt_artifact_contents(NETWORK_DOMAIN, installed)
         return installed
 
-    def _applied_baseline(
-        self, applied: AppliedDomainState, *, persist: bool = False
-    ) -> "AppliedBaseline":
+    def _applied_model(self, applied: AppliedDomainState) -> NetworkModel:
         files = {
             name: self.history.read_revision(applied.revision, name)
             for name in self.history.file_names(applied.revision)
         }
-        model = _resolve(
+        return _resolve(
             desired_from_files(files, "previous successfully applied revision")
         )
+
+    def _applied_baseline(self, applied: AppliedDomainState) -> "AppliedBaseline":
         return AppliedBaseline(
-            model,
-            self._applied_artifacts(applied, persist=persist),
+            self._applied_model(applied),
+            self._applied_artifacts(applied),
             applied.artifact_hashes,
+            applied.artifact_contents is None,
         )
 
     def _drift(self, hashes: Mapping[str, str]) -> tuple[ArtifactDrift, ...]:
@@ -407,11 +404,7 @@ class NetworkStateService:
             if progress.store_ready
             else None
         )
-        baseline = (
-            self._applied_baseline(applied, persist=True)
-            if applied is not None
-            else None
-        )
+        baseline = self._applied_baseline(applied) if applied is not None else None
         expected = baseline.hashes if baseline is not None else {}
         drift = self._drift(expected)
         if applied is None and drift:
@@ -567,13 +560,10 @@ class NetworkStateService:
                 timeout=self.verification_timeout,
                 reconfigure=reconfigure,
             )
-            _verify_physical_devices(
-                model,
-                snapshot,
-                physical_ifindices,
-                previous_links | desired_links,
-            )
             if process_physical:
+                _verify_physical_devices(
+                    model, snapshot, physical_ifindices, previous_links | desired_links
+                )
                 for device in describe_devices(
                     model, model, snapshot, desired_links, self.paths.networkd_path
                 ):
@@ -667,6 +657,8 @@ class NetworkStateService:
                 physical_ifindices,
                 previous_links | desired_links,
             )
+        if baseline is not None and baseline.needs_adoption:
+            self.store.adopt_artifact_contents(NETWORK_DOMAIN, baseline.artifacts)
         self.warnings = activate_network(
             backend=self.backend,
             services=self.services,
@@ -729,15 +721,16 @@ class NetworkStateService:
         desired_revision = self.history.revision_for_contents(files)
         applied = self.store.get_domain_state(NETWORK_DOMAIN)
         last_outcome = self.store.get_last_apply_outcome(NETWORK_DOMAIN)
-        baseline = self._applied_baseline(applied) if applied is not None else None
-        links = recorded_links(baseline.artifacts if baseline else {})
+        applied_model = self._applied_model(applied) if applied is not None else None
+        applied_contents = applied.artifact_contents if applied else None
+        links = recorded_links(applied_contents or {})
         devices: tuple[DeviceStatus, ...] = ()
         observation_error = None
         try:
             model = _resolve(desired_from_files(files, "current network configuration"))
             devices = describe_devices(
                 model,
-                baseline.model if baseline else None,
+                applied_model,
                 self.inspector.inspect(self._inspection_timeout),
                 links,
                 self.paths.networkd_path,
@@ -756,8 +749,7 @@ class NetworkStateService:
             )
         delegation = None
         if any(self.services.owns(name) for name in applied.artifact_hashes):
-            assert baseline is not None
-            delegation = self.services.observe(baseline.artifacts)
+            delegation = self.services.observe(self._applied_artifacts(applied))
         if desired_revision != applied.revision:
             matches = desired_revision is None and self.history.contents_match(
                 applied.revision, files
@@ -796,14 +788,14 @@ class NetworkStateService:
                 kind = NetworkStatusKind.LINK_ACTIVATION_PENDING
             elif LinkSettingState.UNKNOWN in link_states or (
                 observation_error
-                and baseline is not None
+                and applied_model is not None
                 and any(
                     isinstance(device.settings, PhysicalSettings)
                     and (
                         device.settings.manages_link
                         or device.settings.enabled is not None
                     )
-                    for device in baseline.model.devices
+                    for device in applied_model.devices
                 )
             ):
                 kind = NetworkStatusKind.LINK_UNVERIFIED
@@ -971,6 +963,7 @@ class AppliedBaseline:
     model: NetworkModel
     artifacts: Mapping[str, bytes]
     hashes: Mapping[str, str]
+    needs_adoption: bool = False
 
     def text(self) -> dict[str, str]:
         return {name: content.decode() for name, content in self.artifacts.items()}

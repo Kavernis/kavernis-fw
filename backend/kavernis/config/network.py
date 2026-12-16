@@ -107,10 +107,14 @@ class EthernetConfig(StrictConfig):
             },
         }
     )
-    autonegotiation: ExplicitBool = None
-    speed: Annotated[int, Field(strict=True, gt=0)] | SkipJsonSchema[None] = None
-    duplex: Literal["half", "full"] | SkipJsonSchema[None] = None
-    wake_on_lan: ExplicitBool = None
+    autonegotiation: ExplicitBool = Field(default_factory=lambda: None)
+    speed: Annotated[int, Field(strict=True, gt=0)] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    duplex: Literal["half", "full"] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    wake_on_lan: ExplicitBool = Field(default_factory=lambda: None)
 
     _explicit = field_validator(
         "autonegotiation", "speed", "duplex", "wake_on_lan", mode="before"
@@ -140,9 +144,11 @@ class PhysicalDeviceConfig(BaseDeviceConfig):
             ),
         ]
         | SkipJsonSchema[None]
-    ) = None
-    enabled: ExplicitBool = None
-    ethernet: EthernetConfig | SkipJsonSchema[None] = None
+    ) = Field(default_factory=lambda: None)
+    enabled: ExplicitBool = Field(default_factory=lambda: None)
+    ethernet: EthernetConfig | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
 
     _explicit = field_validator("mac_address", "enabled", "ethernet", mode="before")(
         _require_explicit_value

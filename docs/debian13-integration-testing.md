@@ -97,6 +97,12 @@ sudo systemctl reboot
 ```
 
 Replace `enp1s0` with the actual management device. The preparation script
+installs the full Debian amd64 kernel and `ethtool` for the e1000e test NIC.
+Set the full kernel as the golden image's default if the cloud image boots a
+cloud kernel without that driver. Verify `modinfo e1000e` on the active kernel
+after reboot.
+
+The preparation script
 refuses non-VMs, non-Debian-13 systems, non-root callers, and omission of the
 explicit acknowledgement. It installs the Python/test/networkd dependencies,
 creates `/etc/systemd/network/10-kavernis-management.network` with DHCP and RA,

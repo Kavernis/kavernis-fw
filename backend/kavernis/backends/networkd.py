@@ -598,8 +598,12 @@ class SystemdNetworkdBackend:
         # primitive independently testable without adding a second backend.
         self._activation = activation
 
-    def render(self, model: NetworkModel) -> NetworkdConfiguration:
-        return generate(model)
+    def render(
+        self,
+        model: NetworkModel,
+        ethernet_identities: Mapping[str, EthernetIdentity] | None = None,
+    ) -> NetworkdConfiguration:
+        return generate(model, ethernet_identities)
 
     def validate(self, candidate: NetworkdConfiguration) -> None:
         validate(candidate)
@@ -854,6 +858,7 @@ def apply(
                 directory,
                 {key: identity for key, (_, identity) in desired_links.items()},
                 {name for name in previous if LINK_FILENAME.fullmatch(name)},
+                {name for name, _ in desired_links.values()},
             )
     except OSError as error:
         raise NetworkdApplyError(f"cannot read managed artifacts: {error}") from error

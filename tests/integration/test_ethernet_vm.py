@@ -38,7 +38,7 @@ def setup(root, directory):
     command("systemd-detect-virt", "--vm")
     assert SENTINEL.is_file() and not SENTINEL.is_symlink()
     assert SENTINEL.read_text() == "KAVERNIS_DISPOSABLE_NETWORKD_TEST_IMAGE=1\n"
-    assert not PHASE and RUN_MARKER.is_file() or PHASE in ("prepare", "verify")
+    assert (PHASE is None and RUN_MARKER.is_file()) or PHASE in ("prepare", "verify")
     assert command("systemctl", "--version").stdout.split()[1] == "257"
     state = NetworkStateService(
         NetworkStatePaths(
@@ -51,11 +51,13 @@ def setup(root, directory):
             lock_path=root / "network.lock",
         )
     )
-    (nic,) = [
+    matches = [
         item
         for item in state.inspector.inspect(10).links
         if item.ethernet.permanent_mac == PERMANENT
     ]
+    assert len(matches) == 1, "expected the dedicated emulated PCIe Ethernet NIC"
+    (nic,) = matches
     assert nic.ethernet_device and nic.driver == "e1000e" and nic.path
     assert all(
         route.get("dev") != nic.name
@@ -178,7 +180,7 @@ def test_networkd_failure_preserves_ethernet_baseline(dedicated_nic, monkeypatch
     assert observed(state).admin_up is False
 
 
-def test_forced_ethernet_and_wake_modes_when_emulated(dedicated_nic):
+def test_forced_mode_and_wake_disable_when_emulated(dedicated_nic):
     state, nic = dedicated_nic
     capabilities = nic.ethernet
     if (
@@ -215,11 +217,13 @@ def test_forced_ethernet_and_wake_modes_when_emulated(dedicated_nic):
     settings = {setting.property: setting.state for setting in device.settings}
     for key in ("autonegotiation", "speed", "duplex", "wake_on_lan"):
         assert settings[f"ethernet.{key}"] is LinkSettingState.MATCHES
-    if (
-        capabilities.supported_wake_modes is None
-        or "g" not in capabilities.supported_wake_modes
-    ):
-        return
+
+
+def test_magic_packet_policy_when_emulated(dedicated_nic):
+    state, nic = dedicated_nic
+    supported = nic.ethernet.supported_wake_modes
+    if supported is None or "g" not in supported:
+        pytest.skip("e1000e does not expose magic-packet support on this virtual NIC")
     write(state, nic.name, enabled=False, ethernet={"wake_on_lan": True})
     state.apply(confirmed=True)
     reinitialize_udev(nic.name)

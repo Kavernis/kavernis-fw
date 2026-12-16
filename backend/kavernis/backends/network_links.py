@@ -18,7 +18,9 @@ _PATH = r"[A-Za-z0-9_.:+-]+"
 _MAC = r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}"
 _BPS_PER_MBIT = 1_000_000
 _STOCK_LINK = Path("/usr/lib/systemd/network/99-default.link")
+STOCK_LINK_PATHS = (str(_STOCK_LINK), "/lib/systemd/network/99-default.link")
 _SYSTEM_DIRECTORIES = (
+    Path("/etc/systemd/network"),
     Path("/run/systemd/network"),
     Path("/usr/local/lib/systemd/network"),
     _STOCK_LINK.parent,
@@ -142,6 +144,7 @@ def bind_ethernet(
 ) -> dict[str, EthernetIdentity]:
     by_name = {link.name: link for link in snapshot.links}
     result = {}
+    candidates = set()
     for device in model.devices:
         settings = device.settings
         if not isinstance(settings, PhysicalSettings) or (
@@ -167,10 +170,26 @@ def bind_ethernet(
                 f"physical device {device.name}: ambiguous Ethernet identity"
             )
         if settings.manages_link:
+            selected = Path(link.link_file) if link.link_file else None
+            if selected is not None and str(selected) not in STOCK_LINK_PATHS:
+                owned = LINK_FILENAME.fullmatch(selected.name)
+                if (
+                    selected.parent != directory
+                    or owned is None
+                    or owned[1] != device.id
+                ):
+                    raise ValueError(
+                        f"{device.name}: udev selected foreign policy {selected}"
+                    )
+            if link.link_dropins:
+                raise ValueError(f"{device.name}: udev selected foreign .link drop-ins")
             _validate_capabilities(link, settings)
             result[device.id] = identity
+            candidates.add(render_link(device.id, settings, identity)[0])
     if result:
-        check_link_ownership(directory, result, {name for name, _ in applied.values()})
+        check_link_ownership(
+            directory, result, {name for name, _ in applied.values()}, candidates
+        )
     return result
 
 
@@ -199,19 +218,29 @@ def _validate_capabilities(link: RuntimeLink, settings: PhysicalSettings) -> Non
 
 
 def check_link_ownership(
-    directory: Path, identities: Mapping[str, EthernetIdentity], owned: set[str]
+    directory: Path,
+    identities: Mapping[str, EthernetIdentity],
+    owned: set[str],
+    candidates: set[str],
 ) -> None:
     """Refuse foreign policies that may match the same NIC at any priority.
 
     Only immutable, independently parsed match conditions can prove disjointness.
     Complex rules and drop-ins require operator review.
     """
-    directories = tuple(
-        dict.fromkeys((directory, Path("/etc/systemd/network"), *_SYSTEM_DIRECTORIES))
-    )
+    directories: tuple[Path, ...] = _SYSTEM_DIRECTORIES
+    if directory not in directories:
+        directories = (directory, *directories)
     files: dict[str, Path] = {}
     for root in reversed(directories):
-        files.update((path.name, path) for path in root.glob("*.link"))
+        for path in root.glob("*.link"):
+            if path.name in candidates and (
+                root != directory or path.name not in owned
+            ):
+                raise ValueError(
+                    f"conflicting .link policy {path}; review native ownership"
+                )
+            files[path.name] = path
     for filename, path in sorted(files.items()):
         if path.is_symlink() and path.resolve() == Path("/dev/null"):
             continue
@@ -268,7 +297,7 @@ def _disjoint(content: str, identity: EthernetIdentity) -> bool:
     kinds = matches.get("Kind", [])
     return bool(
         kinds
-        and all(re.fullmatch(r"[a-z0-9_*-]+", item) for item in kinds)
+        and set(kinds) <= {"veth", "bridge", "tun", "sit", "vlan"}
         or paths
         and all(re.fullmatch(r"[A-Za-z0-9_.:+*?-]+", item) for item in paths)
         and not any(fnmatchcase(identity.path, item) for item in paths)

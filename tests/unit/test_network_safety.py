@@ -597,7 +597,7 @@ def test_network_lock_remains_held_during_verification(tmp_path, monkeypatch, na
         with pytest.raises(LockUnavailableError), network_lock(state.paths.lock_path):
             pytest.fail("lock released before verification")
         verified.append(True)
-        original(*args, **kwargs)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(core, "verify_runtime", verify)
     state.apply(confirmed=True)

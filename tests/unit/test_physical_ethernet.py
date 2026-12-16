@@ -1,4 +1,5 @@
 import subprocess
+from dataclasses import replace
 
 import pytest
 import yaml
@@ -104,6 +105,18 @@ def test_native_rendering_is_narrow_and_leaves_omitted_properties_unmanaged():
         "ActivationPolicy=always-down\n" in candidate.files["10-kavernis-nic.network"]
     )
     assert ".link" not in "".join(plan_network(desired([physical()])).files)
+    for enabled, native in ((True, "magic"), (False, "off")):
+        wake = plan_network(
+            desired([physical() | {"ethernet": {"wake_on_lan": enabled}}]), binding
+        )
+        (policy,) = [
+            data for name, data in wake.files.items() if name.endswith(".link")
+        ]
+        assert f"WakeOnLan={native}\n" in policy
+        assert (
+            "AutoNegotiation=" not in policy
+            and "MACAddress=" not in policy.split("[Link]")[1]
+        )
     with pytest.raises(networkd.NetworkdValidationError):
         networkd.validate(
             networkd.NetworkdConfiguration({link: content.replace(PATH, "*")})
@@ -330,3 +343,44 @@ def test_runtime_failure_and_unavailable_nic_preserve_receipt(physical_host):
     assert not list(state.paths.networkd_path.glob("*.link"))
     host.missing = True
     assert status(state).devices[0].observed is None
+
+
+def test_known_unsupported_mode_is_refused_before_mutation(physical_host, monkeypatch):
+    state, host, calls = physical_host
+    inspect = host.inspect
+
+    def with_capabilities(timeout):
+        (link,) = inspect(timeout).links
+        return NetworkRuntimeSnapshot(
+            (
+                replace(
+                    link,
+                    ethernet=replace(
+                        link.ethernet,
+                        supported_modes=frozenset({(1000, "full"), (100, "half")}),
+                    ),
+                ),
+            )
+        )
+
+    monkeypatch.setattr(host, "inspect", with_capabilities)
+    write_settings(
+        state, ethernet={"speed": 1000, "duplex": "half", "autonegotiation": False}
+    )
+    with pytest.raises(ValueError, match="no requested speed/duplex mode"):
+        state.apply(confirmed=True)
+    assert not calls and not state.paths.networkd_path.exists()
+
+
+def test_managed_link_drop_in_is_refused(physical_host):
+    state, _, calls = physical_host
+    state.apply(confirmed=True)
+    write_settings(state, mac_address=CUSTOM)
+    candidate, _, _ = state.preview(load_network(state.paths))
+    name = next(name for name in candidate.files if name.endswith(".link"))
+    dropin = state.paths.networkd_path / f"{name}.d/99-override.conf"
+    dropin.parent.mkdir()
+    dropin.write_text("[Match]\nPath=\nPermanentMACAddress=\n")
+    with pytest.raises(ValueError, match="conflicting .link drop-ins"):
+        state.apply(confirmed=True)
+    assert calls == [True] and dropin.exists()

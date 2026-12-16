@@ -110,13 +110,15 @@ print(next(iter(devices)) if len(devices) == 1 else "")
 validate_dependencies() {
     local missing=()
     local program
-    for program in python3 pytest ip journalctl timeout git; do
+    for program in python3 pytest ip ethtool journalctl timeout git; do
         command -v "$program" >/dev/null || missing+=("$program")
     done
     python3 - <<'PY' || missing+=("python modules: jinja2,pydantic,yaml")
 import jinja2, pydantic, yaml
 PY
     ((${#missing[@]} == 0)) || die "missing test dependencies: ${missing[*]}"
+    modinfo e1000e >/dev/null 2>&1 || [[ -d /sys/module/e1000e ]] \
+        || die "the active Debian kernel lacks the e1000e test NIC driver"
 }
 
 capture_network_json() {
