@@ -1,9 +1,16 @@
 """Network resource schemas; cross-resource rules belong to core topology."""
 
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Any, Literal, Self, TypeVar
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
@@ -36,6 +43,14 @@ VirtualName = Annotated[
         json_schema_extra={"not": {"enum": [".", ".."]}},
     ),
 ]
+MAC_PATTERN = r"^[0-9A-Fa-f][02468AaCcEe](?::[0-9A-Fa-f]{2}){5}$"
+ExplicitBool = Annotated[bool, Field(strict=True)] | SkipJsonSchema[None]
+
+
+def _require_explicit_value(value: Any) -> Any:
+    if value is None:
+        raise ValueError("omit the field to leave it unmanaged")
+    return value
 
 
 class StrictConfig(BaseModel):
@@ -82,9 +97,63 @@ class BaseDeviceConfig(StrictConfig):
         return value
 
 
+class EthernetConfig(StrictConfig):
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {"anyOf": [{"required": ["speed"]}, {"required": ["duplex"]}]},
+            "then": {
+                "required": ["autonegotiation"],
+                "properties": {"autonegotiation": {"const": False}},
+            },
+        }
+    )
+    autonegotiation: ExplicitBool = None
+    speed: Annotated[int, Field(strict=True, gt=0)] | SkipJsonSchema[None] = None
+    duplex: Literal["half", "full"] | SkipJsonSchema[None] = None
+    wake_on_lan: ExplicitBool = None
+
+    _explicit = field_validator(
+        "autonegotiation", "speed", "duplex", "wake_on_lan", mode="before"
+    )(_require_explicit_value)
+
+    @model_validator(mode="after")
+    def validate_forced_mode(self) -> Self:
+        if (
+            self.speed is not None or self.duplex is not None
+        ) and self.autonegotiation is not False:
+            raise ValueError("speed and duplex require autonegotiation: false")
+        return self
+
+
 class PhysicalDeviceConfig(BaseDeviceConfig):
     type: Literal["physical"]
     name: DeviceName
+    mac_address: (
+        Annotated[
+            str,
+            Field(
+                strict=True,
+                pattern=MAC_PATTERN,
+                json_schema_extra={
+                    "not": {"const": "00:00:00:00:00:00"},
+                },
+            ),
+        ]
+        | SkipJsonSchema[None]
+    ) = None
+    enabled: ExplicitBool = None
+    ethernet: EthernetConfig | SkipJsonSchema[None] = None
+
+    _explicit = field_validator("mac_address", "enabled", "ethernet", mode="before")(
+        _require_explicit_value
+    )
+
+    @field_validator("mac_address")
+    @classmethod
+    def validate_mac(cls, value: str) -> str:
+        if value == "00:00:00:00:00:00":
+            raise ValueError("the all-zero MAC address is invalid")
+        return value.lower()
 
     @field_validator("name")
     @classmethod

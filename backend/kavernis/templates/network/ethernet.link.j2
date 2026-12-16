@@ -1,0 +1,14 @@
+[Match]
+Type=ether
+Path={{ path }}
+PermanentMACAddress={{ permanent_mac }}
+
+[Link]
+NamePolicy=keep kernel database onboard slot path
+AlternativeNamesPolicy=database onboard slot path mac
+{% if mac_address is not none %}MACAddress={{ mac_address }}
+{% endif %}{% if autonegotiation is not none %}AutoNegotiation={{ autonegotiation }}
+{% endif %}{% if bits_per_second is not none %}BitsPerSecond={{ bits_per_second }}
+{% endif %}{% if duplex is not none %}Duplex={{ duplex }}
+{% endif %}{% if wake_on_lan is not none %}WakeOnLan={{ wake_on_lan }}
+{% endif -%}

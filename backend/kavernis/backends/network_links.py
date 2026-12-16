@@ -1,0 +1,294 @@
+"""Persistent Ethernet policy for systemd-udevd 257."""
+
+import hashlib
+import re
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from fnmatch import fnmatchcase
+from pathlib import Path
+
+from kavernis.backends.ethernet import ethernet_mac
+from kavernis.backends.network_runtime import NetworkRuntimeSnapshot, RuntimeLink
+from kavernis.models.device import PhysicalSettings
+from kavernis.models.network import NetworkModel
+from kavernis.rendering import render_template
+
+LINK_FILENAME = re.compile(r"10-kavernis-([a-z][a-z0-9-]*)-([0-9a-f]{24})\.link")
+_PATH = r"[A-Za-z0-9_.:+-]+"
+_MAC = r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}"
+_BPS_PER_MBIT = 1_000_000
+_STOCK_LINK = Path("/usr/lib/systemd/network/99-default.link")
+_SYSTEM_DIRECTORIES = (
+    Path("/run/systemd/network"),
+    Path("/usr/local/lib/systemd/network"),
+    _STOCK_LINK.parent,
+)
+
+
+@dataclass(frozen=True)
+class EthernetIdentity:
+    path: str
+    permanent_mac: str
+
+    @classmethod
+    def observe(cls, link: RuntimeLink | None) -> "EthernetIdentity | None":
+        if (
+            link is not None
+            and link.ethernet_device
+            and link.path
+            and re.fullmatch(_PATH, link.path)
+            and (permanent := ethernet_mac(link.ethernet.permanent_mac))
+        ):
+            return cls(link.path, permanent)
+        return None
+
+
+@dataclass(frozen=True)
+class LinkTemplateContext:
+    path: str
+    permanent_mac: str
+    mac_address: str | None
+    autonegotiation: str | None
+    bits_per_second: int | None
+    duplex: str | None
+    wake_on_lan: str | None
+
+
+def _filename(identifier: str, content: str) -> str:
+    digest = hashlib.sha256(content.encode()).hexdigest()[:24]
+    return f"10-kavernis-{identifier}-{digest}.link"
+
+
+def render_link(
+    identifier: str, settings: PhysicalSettings, identity: EthernetIdentity
+) -> tuple[str, str]:
+    ethernet = settings.ethernet
+    context = LinkTemplateContext(
+        identity.path,
+        identity.permanent_mac,
+        settings.mac_address,
+        {True: "yes", False: "no"}.get(ethernet.autonegotiation)
+        if ethernet.autonegotiation is not None
+        else None,
+        ethernet.speed * _BPS_PER_MBIT if ethernet.speed is not None else None,
+        ethernet.duplex,
+        {True: "magic", False: "off"}.get(ethernet.wake_on_lan)
+        if ethernet.wake_on_lan is not None
+        else None,
+    )
+    content = render_template("network/ethernet.link.j2", asdict(context))
+    return _filename(identifier, content), content
+
+
+def validate_link(filename: str, content: str) -> EthernetIdentity:
+    """Validate the constrained native grammar and return its exact binding."""
+    name = LINK_FILENAME.fullmatch(filename)
+    match = re.fullmatch(
+        rf"\[Match\]\nType=ether\nPath=({_PATH})\nPermanentMACAddress=({_MAC})\n\n"
+        r"\[Link\]\nNamePolicy=keep kernel database onboard slot path\n"
+        r"AlternativeNamesPolicy=database onboard slot path mac\n"
+        rf"(?:MACAddress=({_MAC})\n)?"
+        r"(?:AutoNegotiation=(yes|no)\n)?"
+        r"(?:BitsPerSecond=([0-9]+)\n)?"
+        r"(?:Duplex=(half|full)\n)?"
+        r"(?:WakeOnLan=(magic|off)\n)?",
+        content,
+    )
+    if name is None or match is None or _filename(name[1], content) != filename:
+        raise ValueError(f"{filename}: invalid Ethernet artifact")
+    path, permanent, mac, autoneg, speed, duplex, wake = match.groups()
+    if (
+        not ethernet_mac(permanent)
+        or (mac is not None and not ethernet_mac(mac))
+        or ((speed or duplex) and autoneg != "no")
+        or (
+            speed is not None
+            and (
+                not 0 < int(speed) < (2**32 - 1) * _BPS_PER_MBIT
+                or int(speed) % _BPS_PER_MBIT
+            )
+        )
+        or not any((mac, autoneg, speed, duplex, wake))
+    ):
+        raise ValueError(f"{filename}: invalid Ethernet directives")
+    return EthernetIdentity(path, permanent)
+
+
+def recorded_links(
+    artifacts: Mapping[str, bytes],
+) -> dict[str, tuple[str, EthernetIdentity]]:
+    result = {}
+    for filename, content in artifacts.items():
+        if match := LINK_FILENAME.fullmatch(filename):
+            if match[1] in result:
+                raise ValueError(f"multiple applied Ethernet artifacts for {match[1]}")
+            bound = re.match(
+                rf"\[Match\]\nType=ether\nPath=({_PATH})\nPermanentMACAddress=({_MAC})\n\n",
+                content.decode(),
+            )
+            if bound is None or ethernet_mac(bound[2]) is None:
+                raise ValueError(
+                    f"{filename}: cannot read the recorded Ethernet identity"
+                )
+            result[match[1]] = filename, EthernetIdentity(bound[1], bound[2])
+    return result
+
+
+def bind_ethernet(
+    model: NetworkModel,
+    snapshot: NetworkRuntimeSnapshot,
+    applied: Mapping[str, tuple[str, EthernetIdentity]],
+    directory: Path,
+) -> dict[str, EthernetIdentity]:
+    by_name = {link.name: link for link in snapshot.links}
+    result = {}
+    for device in model.devices:
+        settings = device.settings
+        if not isinstance(settings, PhysicalSettings) or (
+            not settings.manages_link and device.id not in applied
+        ):
+            continue
+        link = by_name.get(device.name)
+        identity = EthernetIdentity.observe(link)
+        if link is None or identity is None:
+            raise ValueError(
+                f"physical device {device.name}: an Ethernet NIC with a stable udev "
+                "path and a permanent MAC is required for .link management"
+            )
+        if device.id in applied and applied[device.id][1] != identity:
+            raise ValueError(
+                f"physical device {device.name}: applied Ethernet identity mismatch"
+            )
+        if (
+            sum(EthernetIdentity.observe(item) == identity for item in snapshot.links)
+            != 1
+        ):
+            raise ValueError(
+                f"physical device {device.name}: ambiguous Ethernet identity"
+            )
+        if settings.manages_link:
+            _validate_capabilities(link, settings)
+            result[device.id] = identity
+    if result:
+        check_link_ownership(directory, result, {name for name, _ in applied.values()})
+    return result
+
+
+def _validate_capabilities(link: RuntimeLink, settings: PhysicalSettings) -> None:
+    desired, observed = settings.ethernet, link.ethernet
+    if desired.autonegotiation is True and observed.supports_autonegotiation is False:
+        raise ValueError(f"{link.name}: driver reports no autonegotiation support")
+    if (
+        (desired.speed is not None or desired.duplex is not None)
+        and observed.supported_modes is not None
+        and not any(
+            (desired.speed is None or speed == desired.speed)
+            and (desired.duplex is None or duplex == desired.duplex)
+            for speed, duplex in observed.supported_modes
+        )
+    ):
+        raise ValueError(f"{link.name}: driver reports no requested speed/duplex mode")
+    if (
+        desired.wake_on_lan is True
+        and observed.supported_wake_modes is not None
+        and "g" not in observed.supported_wake_modes
+    ):
+        raise ValueError(
+            f"{link.name}: driver reports no magic-packet Wake-on-LAN support"
+        )
+
+
+def check_link_ownership(
+    directory: Path, identities: Mapping[str, EthernetIdentity], owned: set[str]
+) -> None:
+    """Refuse foreign policies that may match the same NIC at any priority.
+
+    Only immutable, independently parsed match conditions can prove disjointness.
+    Complex rules and drop-ins require operator review.
+    """
+    directories = tuple(
+        dict.fromkeys((directory, Path("/etc/systemd/network"), *_SYSTEM_DIRECTORIES))
+    )
+    files: dict[str, Path] = {}
+    for root in reversed(directories):
+        files.update((path.name, path) for path in root.glob("*.link"))
+    for filename, path in sorted(files.items()):
+        if path.is_symlink() and path.resolve() == Path("/dev/null"):
+            continue
+        if not path.is_file():
+            raise ValueError(f"cannot inspect Ethernet policy {path}")
+        dropins = any(
+            item.is_file() or item.is_symlink()
+            for root in directories
+            for item in (root / f"{filename}.d").glob("*.conf")
+        )
+        if path.parent == directory and filename in owned and not dropins:
+            continue
+        content = path.read_text()
+        if path == _STOCK_LINK and not dropins and _is_stock_default(content):
+            continue
+        if content and (
+            dropins
+            or any(not _disjoint(content, identity) for identity in identities.values())
+        ):
+            raise ValueError(
+                f"conflicting .link policy {path}; review native ownership"
+            )
+    for root in directories:
+        for folder in root.glob("10-kavernis-*.link.d"):
+            if any(folder.glob("*.conf")):
+                raise ValueError(
+                    f"conflicting .link drop-ins {folder}; review native ownership"
+                )
+
+
+def _disjoint(content: str, identity: EthernetIdentity) -> bool:
+    # Treat quoting, escapes and continuations as opaque. An invalid Match
+    # directive can be ignored by systemd and turn the file into a catch-all.
+    section = ""
+    matches: dict[str, list[str]] = {}
+    for line in content.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if any(char in line for char in ("\\", '"', "'")):
+            return False
+        if line.startswith("["):
+            section = line
+        elif section == "[Match]":
+            key, _, value = line.partition("=")
+            key, values = key.strip(), value.split()
+            if key in ("Path", "PermanentMACAddress", "Kind"):
+                if values:
+                    matches.setdefault(key, []).extend(values)
+                else:
+                    matches.pop(key, None)
+    paths = matches.get("Path", [])
+    addresses = matches.get("PermanentMACAddress", [])
+    kinds = matches.get("Kind", [])
+    return bool(
+        kinds
+        and all(re.fullmatch(r"[a-z0-9_*-]+", item) for item in kinds)
+        or paths
+        and all(re.fullmatch(r"[A-Za-z0-9_.:+*?-]+", item) for item in paths)
+        and not any(fnmatchcase(identity.path, item) for item in paths)
+        or addresses
+        and all(ethernet_mac(item) for item in addresses)
+        and identity.permanent_mac not in [item.lower() for item in addresses]
+    )
+
+
+def _is_stock_default(content: str) -> bool:
+    lines = [
+        line.strip()
+        for line in content.splitlines()
+        if line.strip() and not line.lstrip().startswith(("#", ";"))
+    ]
+    return lines == [
+        "[Match]",
+        "OriginalName=*",
+        "[Link]",
+        "NamePolicy=keep kernel database onboard slot path",
+        "AlternativeNamesPolicy=database onboard slot path mac",
+        "MACAddressPolicy=persistent",
+    ]

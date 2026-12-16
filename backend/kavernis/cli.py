@@ -24,6 +24,7 @@ from kavernis.core.network import (
     load_network,
 )
 from kavernis.core.network_candidate import NetworkCandidate
+from kavernis.core.network_link_status import ACTIVATION_ACTION, LinkSettingState, Value
 from kavernis.core.network_risk import (
     NetworkApplyRisk,
     NetworkNotice,
@@ -34,6 +35,7 @@ from kavernis.core.network_transition import (
     TransitionOperationKind,
 )
 from kavernis.models.delegation_view import ResolvedDelegation
+from kavernis.models.device import DeviceKind
 from kavernis.state.history import HistoryError
 from kavernis.state.lock import LockUnavailableError
 from kavernis.state.models import ApplyOutcomeKind
@@ -215,6 +217,7 @@ def _print_risk_warning(
     for item in risk.drift:
         print(f"  Artifact drift: {item.kind.value} {item.filename}", file=sys.stderr)
     _print_mtu_release_warnings(risk)
+    _print_physical_changes(risk)
     _print_notices(risk)
     retry = shlex.join(["kavernis", *command, "--confirm"])
     print(
@@ -246,6 +249,40 @@ def _report_risk(risk: NetworkApplyRisk) -> None:
     """Advice shown when an acknowledged or unchanged operation proceeds."""
     _print_notices(risk)
     _print_mtu_release_warnings(risk)
+    _print_physical_changes(risk)
+
+
+def _show(value: Value, missing: str = "unknown") -> str:
+    if value is None:
+        return missing
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _print_physical_changes(risk: NetworkApplyRisk) -> None:
+    for change in risk.physical_changes:
+        before = _show(change.before, "omitted")
+        after = _show(change.after, "omitted")
+        print(
+            f"  Device {change.device_id} ({change.device_name}) "
+            f"{change.property} {before} -> {after}",
+            file=sys.stderr,
+        )
+        if change.affected:
+            print(f"    Affects {', '.join(change.affected)}", file=sys.stderr)
+    if any(change.property == "enabled" for change in risk.physical_changes):
+        print(
+            "  Networkd reconfiguration changes administrative state immediately.",
+            file=sys.stderr,
+        )
+    if any(change.filename.endswith(".link") for change in risk.artifacts):
+        print(
+            "  .link changes take effect at device initialization. "
+            f"{ACTIVATION_ACTION}. "
+            "Released properties may retain their current values.",
+            file=sys.stderr,
+        )
 
 
 def _print_mtu_release_warnings(risk: NetworkApplyRisk) -> None:
@@ -416,6 +453,7 @@ def _print_status(status: NetworkStatus) -> None:
             print(f"Failure: {outcome.message}")
     for item in status.drift:
         print(f"Drift: {item.kind.value} {item.filename}")
+    _print_runtime(status)
     print("DHCPv6 Prefix Delegation")
     if status.delegation is None:
         print("  Unconfigured in the applied revision")
@@ -439,6 +477,79 @@ def _print_status(status: NetworkStatus) -> None:
         print("  Verified by this report: " + "; ".join(pd.verified))
     if pd.assumed:
         print("  Not verified (presumed): " + "; ".join(pd.assumed))
+
+
+def _print_runtime(status: NetworkStatus) -> None:
+    administrative = {True: "UP", False: "DOWN", None: "unknown"}
+    carrier = {True: "detected", False: "not detected", None: "unknown"}
+    if status.observation_error:
+        print(f"Link runtime unavailable: {status.observation_error}")
+    for physical, title in (
+        (True, "Physical interfaces"),
+        (False, "Virtual interfaces"),
+    ):
+        devices = [
+            item
+            for item in status.devices
+            if (item.kind is DeviceKind.PHYSICAL) == physical
+        ]
+        if not devices:
+            continue
+        print(title)
+        for item in devices:
+            print(f"  {item.display_name or item.id} ({item.name}) [{item.kind.value}]")
+            link = item.observed
+            if link is None:
+                print("    Device unavailable")
+            else:
+                print(f"    Administrative: {administrative[link.admin_up]}")
+                print(f"    Carrier: {carrier[link.carrier]}")
+                print(f"    Kernel operstate: {_show(link.kernel_operstate)}")
+                print(
+                    f"    Networkd operational/setup: {_show(link.networkd_operstate)}"
+                    f"/{_show(link.setup_state)}"
+                )
+                print(f"    MAC: {_show(link.mac_address)}  MTU: {_show(link.mtu)}")
+                if physical:
+                    speed = link.ethernet.speed if link.carrier else None
+                    speed_text = "unknown" if speed is None else f"{speed} Mb/s"
+                    print(f"    Permanent MAC: {_show(link.ethernet.permanent_mac)}")
+                    print(
+                        f"    Link speed: {speed_text}  "
+                        f"Duplex: {_show(link.ethernet.duplex)}"
+                    )
+                    print(
+                        f"    Autonegotiation: {_show(link.ethernet.autonegotiation)}"
+                    )
+                    print(f"    Wake-on-LAN flags: {_show(link.ethernet.wake_modes)}")
+                    print(f"    Driver: {_show(link.driver)}")
+                    print(f"    Selected .link: {_show(link.link_file)}")
+                stats = link.statistics
+                print(
+                    f"    RX: {_show(stats.rx_bytes)} bytes, "
+                    f"{_show(stats.rx_packets)} packets, "
+                    f"{_show(stats.rx_errors)} errors, "
+                    f"{_show(stats.rx_dropped)} dropped"
+                )
+                print(
+                    f"    TX: {_show(stats.tx_bytes)} bytes, "
+                    f"{_show(stats.tx_packets)} packets, "
+                    f"{_show(stats.tx_errors)} errors, "
+                    f"{_show(stats.tx_dropped)} dropped"
+                )
+            if item.installed_link:
+                print(f"    Applied .link: {item.installed_link}")
+            if item.detail:
+                print(f"    .link: {item.detail}")
+            if item.activation is LinkSettingState.PENDING_ACTIVATION:
+                print(f"    {ACTIVATION_ACTION}.")
+            for setting in item.settings:
+                print(
+                    f"    {setting.property}: "
+                    f"desired {_show(setting.desired, 'omitted')}, "
+                    f"applied {_show(setting.applied, 'omitted')}, "
+                    f"observed {_show(setting.observed)} ({setting.state.value})"
+                )
 
 
 if __name__ == "__main__":  # pragma: no cover

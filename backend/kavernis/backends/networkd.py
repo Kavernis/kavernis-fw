@@ -16,6 +16,14 @@ from math import isfinite
 from pathlib import Path
 from typing import Any, Protocol
 
+from kavernis.backends.network_links import (
+    LINK_FILENAME,
+    EthernetIdentity,
+    check_link_ownership,
+    recorded_links,
+    render_link,
+    validate_link,
+)
 from kavernis.backends.network_runtime import effective_onlink
 from kavernis.core.network_transition import (
     LinkIdentity,
@@ -30,6 +38,7 @@ from kavernis.models.device import (
     BridgeSettings,
     DeviceKind,
     NetworkDevice,
+    PhysicalSettings,
     VLANSettings,
 )
 from kavernis.models.interface import (
@@ -642,6 +651,7 @@ class NetworkTemplateContext:
 
     device: str
     mtu: int | None
+    activation_policy: str | None
     addresses: tuple[str, ...]
     dhcp: str | None
     dhcp_v4: "DHCPv4TemplateContext | None"
@@ -691,7 +701,10 @@ class BridgeNetdevTemplateContext:
     stp: str
 
 
-def generate(model: NetworkModel) -> NetworkdConfiguration:
+def generate(
+    model: NetworkModel,
+    ethernet_identities: Mapping[str, EthernetIdentity] | None = None,
+) -> NetworkdConfiguration:
     """Render each device's topology and L3 configuration.
 
     KeepConfiguration=yes preserves foreign addresses during networkd reload.
@@ -732,6 +745,19 @@ def generate(model: NetworkModel) -> NetworkdConfiguration:
     for device in sorted(model.devices, key=lambda item: item.id):
         interface = interfaces.get(device.id)
         stem = f"10-kavernis-{device.id}"
+        settings = device.settings
+        activation_policy = None
+        if isinstance(settings, PhysicalSettings):
+            if settings.enabled is not None:
+                activation_policy = "up" if settings.enabled else "always-down"
+            if settings.manages_link:
+                identity = (ethernet_identities or {}).get(device.id)
+                if identity is None:
+                    raise NetworkdValidationError(
+                        f"{device.name}: missing Ethernet identity"
+                    )
+                filename, content = render_link(device.id, settings, identity)
+                files[filename] = content
         files[f"{stem}.network"] = _render_network(
             device.name,
             interface.addressing if interface else InterfaceAddressing(),
@@ -739,6 +765,7 @@ def generate(model: NetworkModel) -> NetworkdConfiguration:
             bridges.get(device.id),
             tuple(routes[interface.id]) if interface else (),
             mtu=device.mtu,
+            activation_policy=activation_policy,
         )
         if isinstance(device.settings, VLANSettings):
             files[f"{stem}.netdev"] = render_template(
@@ -774,11 +801,18 @@ def validate(candidate: NetworkdConfiguration) -> None:
         )
 
     for filename, content in candidate.files.items():
-        if not MANAGED_FILENAME.fullmatch(filename):
+        if not (
+            MANAGED_FILENAME.fullmatch(filename) or LINK_FILENAME.fullmatch(filename)
+        ):
             raise NetworkdValidationError(f"unsafe networkd filename: {filename}")
         if "/" in filename or "\\" in filename:
             raise NetworkdValidationError(f"unsafe networkd filename: {filename}")
-        if filename.endswith(".netdev"):
+        if filename.endswith(".link"):
+            try:
+                validate_link(filename, content)
+            except ValueError as error:
+                raise NetworkdValidationError(str(error)) from error
+        elif filename.endswith(".netdev"):
             if "\nKind=bridge\n" in content:
                 _validate_bridge_netdev(filename, content)
             else:
@@ -811,8 +845,16 @@ def apply(
     validate(candidate)
     if not isfinite(reload_timeout) or reload_timeout <= 0:
         raise ValueError("reload timeout must be positive")
+    desired = {name: content.encode() for name, content in candidate.files.items()}
     try:
         previous = _managed_files_bytes(directory)
+        desired_links = recorded_links(desired)
+        if desired_links:
+            check_link_ownership(
+                directory,
+                {key: identity for key, (_, identity) in desired_links.items()},
+                {name for name in previous if LINK_FILENAME.fullmatch(name)},
+            )
     except OSError as error:
         raise NetworkdApplyError(f"cannot read managed artifacts: {error}") from error
     except BaseException as error:
@@ -823,10 +865,8 @@ def apply(
     lifecycle = NativeLifecycleProgress()
     try:
         directory.mkdir(parents=True, exist_ok=True)
-        for filename, content in candidate.files.items():
-            _install_artifact(
-                directory / filename, content.encode(), previous.get(filename)
-            )
+        for filename, content in desired.items():
+            _install_artifact(directory / filename, content, previous.get(filename))
         for filename in sorted(set(previous) - set(candidate.files)):
             (directory / filename).unlink()
         _sync_directory(directory)
@@ -874,6 +914,13 @@ def apply(
             operations,
             lifecycle,
         )
+        if any(
+            name.endswith(".link") and previous.get(name) != desired.get(name)
+            for name in previous.keys() | desired.keys()
+        ):
+            recovery += (
+                "; .link file recovery cannot undo an intervening udev activation"
+            )
         detail = f"apply failed during {phase}: {error}; {recovery}"
         if isinstance(error, subprocess.CalledProcessError):
             detail += f"; {error.stderr}"
@@ -1002,7 +1049,7 @@ def _managed_files_bytes(directory: Path) -> dict[str, bytes]:
         return {}
     result: dict[str, bytes] = {}
     for path in directory.iterdir():
-        if MANAGED_FILENAME.fullmatch(path.name):
+        if MANAGED_FILENAME.fullmatch(path.name) or LINK_FILENAME.fullmatch(path.name):
             if path.is_symlink() or not path.is_file():
                 raise OSError(f"managed artifact is not a regular file: {path}")
             result[path.name] = path.read_bytes()
@@ -1068,7 +1115,8 @@ def _validate_network(filename: str, content: str) -> None:
     """Accept only the constrained syntax emitted by the packaged template."""
     pattern = (
         r"\[Match\]\nName=[A-Za-z0-9_.:-]+\n\n"
-        r"(?:\[Link\]\nMTUBytes=[0-9]+\n\n)?\[Network\]\n"
+        r"(?:\[Link\]\n(?:MTUBytes=[0-9]+\n)?"
+        r"(?:ActivationPolicy=(?:up|always-down)\n)?\n)?\[Network\]\n"
         r"(?:KeepConfiguration=yes\n)?"
         r"(?:Address=[A-Za-z0-9_.:%/-]+\n)*"
         r"(?:IPv6AcceptRA=(?:yes|no)\n)?"
@@ -1134,6 +1182,7 @@ def _render_network(
     routes: tuple[RouteTemplateContext, ...] = (),
     *,
     mtu: int | None = None,
+    activation_policy: str | None = None,
 ) -> str:
     """Resolve network intent into the limited context used by the template."""
     addresses = tuple(
@@ -1186,6 +1235,7 @@ def _render_network(
     context = NetworkTemplateContext(
         device=device_name,
         mtu=mtu,
+        activation_policy=activation_policy,
         addresses=addresses,
         dhcp=dhcp,
         dhcp_v4=dhcp_v4,

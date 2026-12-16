@@ -70,6 +70,62 @@
       "title": "BridgeDeviceConfig",
       "type": "object"
     },
+    "EthernetConfig": {
+      "additionalProperties": false,
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "speed"
+            ]
+          },
+          {
+            "required": [
+              "duplex"
+            ]
+          }
+        ]
+      },
+      "properties": {
+        "autonegotiation": {
+          "default": null,
+          "title": "Autonegotiation",
+          "type": "boolean"
+        },
+        "speed": {
+          "default": null,
+          "exclusiveMinimum": 0,
+          "title": "Speed",
+          "type": "integer"
+        },
+        "duplex": {
+          "default": null,
+          "enum": [
+            "half",
+            "full"
+          ],
+          "title": "Duplex",
+          "type": "string"
+        },
+        "wake_on_lan": {
+          "default": null,
+          "title": "Wake On Lan",
+          "type": "boolean"
+        }
+      },
+      "then": {
+        "properties": {
+          "autonegotiation": {
+            "const": false
+          }
+        },
+        "required": [
+          "autonegotiation"
+        ]
+      },
+      "title": "EthernetConfig",
+      "type": "object"
+    },
     "PhysicalDeviceConfig": {
       "additionalProperties": false,
       "properties": {
@@ -100,6 +156,25 @@
           "pattern": "^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$",
           "title": "Name",
           "type": "string"
+        },
+        "mac_address": {
+          "default": null,
+          "not": {
+            "const": "00:00:00:00:00:00"
+          },
+          "pattern": "^[0-9A-Fa-f][02468AaCcEe](?::[0-9A-Fa-f]{2}){5}$",
+          "title": "Mac Address",
+          "type": "string"
+        },
+        "enabled": {
+          "default": null,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "ethernet": {
+          "$ref": "#/$defs/EthernetConfig",
+          "default": null,
+          "title": "Ethernet"
         }
       },
       "required": [

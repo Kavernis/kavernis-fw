@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import Literal
 
 # Linux Ethernet minimum and signed net_device MTU limit. Individual drivers
 # and virtual device types may expose narrower limits.
@@ -18,8 +19,24 @@ class DeviceKind(Enum):
 
 
 @dataclass(frozen=True)
+class EthernetSettings:
+    autonegotiation: bool | None = None
+    speed: int | None = None  # Mbit/s
+    duplex: Literal["half", "full"] | None = None
+    wake_on_lan: bool | None = None
+
+
+@dataclass(frozen=True)
 class PhysicalSettings:
     """Adopt an existing kernel device without creating it."""
+
+    mac_address: str | None = None
+    enabled: bool | None = None
+    ethernet: EthernetSettings = EthernetSettings()
+
+    @property
+    def manages_link(self) -> bool:
+        return self.mac_address is not None or self.ethernet != EthernetSettings()
 
 
 @dataclass(frozen=True)

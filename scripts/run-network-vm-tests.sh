@@ -14,6 +14,7 @@ guest_user=kavernis
 libvirt_network=default
 libvirt_uri=qemu:///system
 keep_on_failure=false
+reboot_scenarios=false
 boot_timeout=180
 ssh_timeout=15
 test_timeout=900
@@ -38,6 +39,7 @@ Options:
   --boot-timeout SECONDS  guest readiness timeout (default: 180)
   --ssh-timeout SECONDS   one SSH/SCP operation timeout (default: 15)
   --test-timeout SECONDS  guest pytest timeout (default: 900)
+  --reboot-scenarios      also run Ethernet and DHCPv6-PD reboot scenarios
   --keep-on-failure       retain the owned VM and overlay for investigation
   -h, --help              show this help
 
@@ -64,6 +66,7 @@ while [[ $# -gt 0 ]]; do
         --ssh-timeout) need_value "$1" "${2-}"; ssh_timeout=$2; shift 2 ;;
         --test-timeout) need_value "$1" "${2-}"; test_timeout=$2; shift 2 ;;
         --keep-on-failure) keep_on_failure=true; shift ;;
+        --reboot-scenarios) reboot_scenarios=true; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
     esac
@@ -102,6 +105,9 @@ manifest="$run_dir/manifest.json"
 known_hosts="$run_dir/known_hosts"
 host_log="$run_dir/host.log"
 remote_dir="/tmp/kavernis-network-vm-$run_id"
+if [[ $reboot_scenarios == true ]]; then
+    remote_dir="/var/tmp/kavernis-network-vm-$run_id"
+fi
 domain_created=false
 run_result=1
 cleanup_error=0
@@ -207,7 +213,9 @@ write_manifest
 
 virt-install --connect "$libvirt_uri" --name "$domain" --memory 2048 --vcpus 2 --import \
     --disk "path=$overlay,format=qcow2,bus=virtio" --disk "path=$seed,device=cdrom" \
-    --network "network=$libvirt_network,model=virtio" --os-variant debian13 --graphics none \
+    --network "network=$libvirt_network,model=virtio" \
+    --network "type=user,model=e1000,mac=52:54:00:4b:56:01" \
+    --os-variant debian13 --graphics none \
     --noautoconsole >>"$host_log" 2>&1 || die "VM provisioning/startup failed"
 domain_created=true
 
@@ -255,6 +263,48 @@ set -e
 if ((collect_status != 0)); then
     note "artifact collection failed (guest may be unreachable); see $host_log"
     ((run_result != 0)) || run_result=71
+fi
+
+run_reboot_scenario() {
+    local scenario=$1 phase_variable=$2 test_file=$3
+    local old_boot guard runner phase outcome deadline destination="$run_dir/reboot-$1"
+    mkdir -p "$destination" || return 71
+    owns_domain || return 70
+    guard="test \"\$(cat /var/lib/cloud/data/instance-id)\" = 'kavernis-$run_id' && systemd-detect-virt --vm >/dev/null && sudo -n grep -qx 'KAVERNIS_DISPOSABLE_NETWORKD_TEST_IMAGE=1' /etc/kavernis/disposable-networkd-test-image"
+    runner="cd '$remote_dir/source' && sudo -n env PYTHONPATH='$remote_dir/source/backend' KAVERNIS_DISPOSABLE_NETWORKD_VM=1"
+    old_boot=$(timeout "$ssh_timeout" "${SSH[@]}" "$guest" "$guard && cat /proc/sys/kernel/random/boot_id") || return 70
+    [[ $old_boot =~ ^[0-9a-f-]{36}$ ]] || return 70
+    printf '%s\n' "$old_boot" >"$destination/boot-before"
+    for phase in prepare verify; do
+        outcome=0
+        timeout "$test_timeout" "${SSH[@]}" "$guest" \
+            "$guard && $runner $phase_variable=$phase pytest -q '$test_file' --junitxml='$remote_dir/$scenario-$phase.xml'" \
+            >"$destination/$phase.log" 2>&1 || outcome=$?
+        timeout "$ssh_timeout" "${SCP[@]}" "$guest:$remote_dir/$scenario-$phase.xml" \
+            "$destination/$phase.xml" >>"$host_log" 2>&1 || { ((outcome != 0)) || outcome=71; }
+        ((outcome == 0)) || return "$outcome"
+        if [[ $phase == prepare ]]; then
+            owns_domain || return 70
+            timeout "$ssh_timeout" "${SSH[@]}" "$guest" "$guard && sudo -n systemctl --no-block reboot" \
+                >>"$host_log" 2>&1 || return 70
+            deadline=$((SECONDS + boot_timeout))
+            until timeout "$ssh_timeout" "${SSH[@]}" "$guest" \
+                "$guard && test \"\$(cat /proc/sys/kernel/random/boot_id)\" != '$old_boot' && cat /proc/sys/kernel/random/boot_id" \
+                >"$destination/boot-after" 2>>"$host_log"; do
+                ((SECONDS < deadline)) || return 70
+                sleep 3
+            done
+        fi
+    done
+}
+
+if ((run_result == 0)) && [[ $reboot_scenarios == true ]]; then
+    run_reboot_scenario ethernet KAVERNIS_ETHERNET_REBOOT_PHASE tests/integration/test_ethernet_vm.py::test_ethernet_reboot \
+        || run_result=$?
+    if ((run_result == 0)); then
+        run_reboot_scenario pd KAVERNIS_PD_REBOOT_PHASE tests/integration/test_pd_reboot_vm.py \
+            || run_result=$?
+    fi
 fi
 if ((run_result == 0)); then
     note "native Debian 13 integration suite passed; reports: $run_dir/reports"

@@ -13,6 +13,7 @@ def test_network_template_renders_resolved_context() -> None:
         {
             "device": "eth1",
             "mtu": None,
+            "activation_policy": None,
             "addresses": ("192.0.2.1/24",),
             "dhcp": None,
             "dhcp_v4": None,

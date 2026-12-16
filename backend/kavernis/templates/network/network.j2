@@ -1,9 +1,10 @@
 [Match]
 Name={{ device }}
 
-{% if mtu is not none %}[Link]
-MTUBytes={{ mtu }}
-
+{% if mtu is not none or activation_policy is not none %}[Link]
+{% if mtu is not none %}MTUBytes={{ mtu }}
+{% endif %}{% if activation_policy is not none %}ActivationPolicy={{ activation_policy }}
+{% endif %}
 {% endif %}[Network]
 KeepConfiguration=yes
 {% for address in addresses %}Address={{ address }}

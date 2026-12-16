@@ -8,6 +8,7 @@ from kavernis.config.network import (
     BridgeDeviceConfig,
     DevicesConfig,
     LogicalInterfacesConfig,
+    PhysicalDeviceConfig,
     RoutingConfig,
     VLANDeviceConfig,
 )
@@ -15,6 +16,7 @@ from kavernis.config.routes import RouteConfig
 from kavernis.models.device import (
     BridgeSettings,
     DeviceSettings,
+    EthernetSettings,
     NetworkDevice,
     PhysicalSettings,
     VLANSettings,
@@ -110,7 +112,21 @@ def resolve_network(
     resolved: list[NetworkDevice] = []
     for device in devices.devices:
         settings: DeviceSettings = PhysicalSettings()
-        if isinstance(device, VLANDeviceConfig):
+        if isinstance(device, PhysicalDeviceConfig):
+            ethernet = device.ethernet
+            settings = PhysicalSettings(
+                device.mac_address,
+                device.enabled,
+                EthernetSettings(
+                    ethernet.autonegotiation,
+                    ethernet.speed,
+                    ethernet.duplex,
+                    ethernet.wake_on_lan,
+                )
+                if ethernet is not None
+                else EthernetSettings(),
+            )
+        elif isinstance(device, VLANDeviceConfig):
             settings = VLANSettings(device.vlan.parent, device.vlan.tag)
         elif isinstance(device, BridgeDeviceConfig):
             settings = BridgeSettings(

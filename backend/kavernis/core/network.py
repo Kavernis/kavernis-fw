@@ -12,10 +12,16 @@ from math import isfinite
 from pathlib import Path
 
 from kavernis.backends.dhcpv6_pd import PrefixDelegationBackend, PrefixDelegationPaths
+from kavernis.backends.network_links import (
+    EthernetIdentity,
+    bind_ethernet,
+    recorded_links,
+)
 from kavernis.backends.network_runtime import (
     DEFAULT_VERIFICATION_TIMEOUT,
     LinuxNetworkRuntimeInspector,
     NetworkRuntimeInspector,
+    NetworkRuntimeSnapshot,
     RuntimeVerificationError,
     verify_runtime,
 )
@@ -41,6 +47,13 @@ from kavernis.config.network import (
 from kavernis.config.resolver import resolve_network
 from kavernis.core.network_activation import ServiceBackend, activate_network
 from kavernis.core.network_candidate import NetworkCandidate, build_candidate
+from kavernis.core.network_link_status import (
+    ACTIVATION_ACTION,
+    DeviceStatus,
+    LinkSettingState,
+    describe_devices,
+    observed_properties,
+)
 from kavernis.core.network_risk import (
     NetworkApplyRisk,
     NetworkNotice,
@@ -53,6 +66,7 @@ from kavernis.core.network_transition import (
     plan_transition,
 )
 from kavernis.core.topology import resolve_topology
+from kavernis.models.device import PhysicalSettings
 from kavernis.models.network import NetworkModel
 from kavernis.models.prefix_delegation import DelegationStatus
 from kavernis.state.history import DesiredStateHistory
@@ -89,6 +103,9 @@ class NetworkStatusKind(StrEnum):
     # native artifacts (a software update): `plan` shows the reconciliation.
     RECONCILIATION_PENDING = "reconciliation pending"
     NOT_YET_APPLIED = "not yet applied"
+    LINK_ACTIVATION_PENDING = "link activation pending"
+    LINK_VERIFICATION_FAILED = "link verification failed"
+    LINK_UNVERIFIED = "link configuration unverified"
 
 
 @dataclass(frozen=True)
@@ -99,6 +116,8 @@ class NetworkStatus:
     drift: tuple[ArtifactDrift, ...]
     last_outcome: ApplyOutcome | None
     delegation: DelegationStatus | None = None
+    devices: tuple[DeviceStatus, ...] = ()
+    observation_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -373,16 +392,16 @@ class NetworkStateService:
     def _prepare_transition(
         self,
         model: NetworkModel,
-        candidate: NetworkCandidate,
         progress: "_Progress",
-        *,
-        confirmed: bool,
-    ) -> tuple["AppliedBaseline | None", NetworkTransitionPlan, NetworkApplyRisk]:
+    ) -> tuple[
+        NetworkCandidate,
+        "AppliedBaseline | None",
+        NetworkTransitionPlan,
+        NetworkApplyRisk,
+    ]:
         # A first apply always installs at least one device file. Avoid creating
         # a state database when that initial activation has not been acknowledged.
-        progress.store_ready = self.store.preflight(
-            NETWORK_DOMAIN, initialize=confirmed
-        )
+        progress.store_ready = self.store.preflight(NETWORK_DOMAIN, initialize=False)
         applied = (
             self.store.get_domain_state(NETWORK_DOMAIN)
             if progress.store_ready
@@ -401,18 +420,27 @@ class NetworkStateService:
                 "the installation in a controlled maintenance environment"
             )
         if any(
-            item.filename.endswith(".netdev") and item.filename not in expected
+            item.filename.endswith((".netdev", ".link"))
+            and item.filename not in expected
             for item in drift
         ):
             raise NetworkdApplyError(
-                "unexpected virtual-device artifact has no applied identity; "
-                "cannot safely retire it through reload"
+                "unexpected native device artifact has no applied identity; "
+                "reconcile ownership before applying"
             )
+        snapshot = self.inspector.inspect(self._inspection_timeout)
         transition_plan = plan_transition(
             baseline.model if baseline is not None else None,
             model,
-            self.inspector.inspect(self._inspection_timeout),
+            snapshot,
         )
+        identities = bind_ethernet(
+            model,
+            snapshot,
+            recorded_links(baseline.artifacts if baseline else {}),
+            self.paths.networkd_path,
+        )
+        candidate = build_candidate(model, identities)
         risk = assess_apply_risk(
             baseline.text() if baseline is not None else {},
             candidate.artifacts,
@@ -421,7 +449,7 @@ class NetworkStateService:
             _notices(candidate),
             self.services.owns,
         )
-        return baseline, transition_plan, risk
+        return candidate, baseline, transition_plan, risk
 
     def preview(
         self, desired: NetworkDesiredState
@@ -437,7 +465,6 @@ class NetworkStateService:
         Kavernis update that generates other artifacts from an unchanged YAML
         shows up here as an ordinary, reviewable change.
         """
-        candidate = plan_network(desired)
         model = _resolve(desired)
         applied = (
             self.store.get_domain_state(NETWORK_DOMAIN)
@@ -445,6 +472,19 @@ class NetworkStateService:
             else None
         )
         if applied is None:
+            identities = {}
+            if any(
+                isinstance(device.settings, PhysicalSettings)
+                and device.settings.manages_link
+                for device in model.devices
+            ):
+                identities = bind_ethernet(
+                    model,
+                    self.inspector.inspect(self._inspection_timeout),
+                    {},
+                    self.paths.networkd_path,
+                )
+            candidate = build_candidate(model, identities)
             transition = draft_transition(None, model)
             return (
                 candidate,
@@ -459,10 +499,20 @@ class NetworkStateService:
                 ),
             )
         baseline = self._applied_baseline(applied)
+        snapshot = self.inspector.inspect(self._inspection_timeout)
+        candidate = build_candidate(
+            model,
+            bind_ethernet(
+                model,
+                snapshot,
+                recorded_links(baseline.artifacts),
+                self.paths.networkd_path,
+            ),
+        )
         transition = plan_transition(
             baseline.model,
             model,
-            self.inspector.inspect(self._inspection_timeout),
+            snapshot,
         )
         return (
             candidate,
@@ -489,6 +539,18 @@ class NetworkStateService:
     ) -> None:
         previous = baseline.model if baseline is not None else None
         recovery_matches = baseline is not None and not self._drift(baseline.hashes)
+        desired_links = recorded_links(
+            {name: content.encode() for name, content in candidate.files.items()}
+        )
+        previous_links = recorded_links(baseline.artifacts if baseline else {})
+        physical_ifindices = dict(transition_plan.physical_ifindices)
+        process_physical = bool(desired_links or previous_links or physical_ifindices)
+        before_runtime = (
+            self.inspector.inspect(self._inspection_timeout)
+            if process_physical
+            else None
+        )
+        physical_warnings = []
 
         reconfigure = (
             self.backend.reconfigure_link
@@ -497,7 +559,7 @@ class NetworkStateService:
         )
 
         def verify() -> None:
-            verify_runtime(
+            snapshot = verify_runtime(
                 model,
                 self.inspector,
                 self.paths.networkd_path,
@@ -505,6 +567,39 @@ class NetworkStateService:
                 timeout=self.verification_timeout,
                 reconfigure=reconfigure,
             )
+            _verify_physical_devices(
+                model,
+                snapshot,
+                physical_ifindices,
+                previous_links | desired_links,
+            )
+            if process_physical:
+                for device in describe_devices(
+                    model, model, snapshot, desired_links, self.paths.networkd_path
+                ):
+                    states = {setting.state for setting in device.settings}
+                    if (
+                        device.activation is LinkSettingState.FAILED
+                        or LinkSettingState.FAILED in states
+                    ):
+                        names = ", ".join(
+                            setting.property
+                            for setting in device.settings
+                            if setting.state is LinkSettingState.FAILED
+                        )
+                        raise RuntimeVerificationError(
+                            f"{device.name}: Ethernet verification failed "
+                            f"({device.detail or names})"
+                        )
+                    if device.activation is LinkSettingState.PENDING_ACTIVATION:
+                        physical_warnings.append(
+                            f"{device.name}: {device.detail}. {ACTIVATION_ACTION}."
+                        )
+                    elif LinkSettingState.UNKNOWN in states:
+                        physical_warnings.append(
+                            f"{device.name}: Ethernet convergence unverified. "
+                            "Check status and driver support."
+                        )
 
         def verify_recovery() -> None:
             if previous is None or not recovery_matches:
@@ -512,7 +607,7 @@ class NetworkStateService:
                     "no matching previous applied artifact baseline; runtime "
                     "restoration cannot be verified"
                 )
-            verify_runtime(
+            snapshot = verify_runtime(
                 previous,
                 self.inspector,
                 self.paths.networkd_path,
@@ -520,6 +615,38 @@ class NetworkStateService:
                 timeout=self.verification_timeout,
                 reconfigure=reconfigure,
             )
+            if process_physical:
+                _verify_physical_devices(
+                    previous, snapshot, physical_ifindices, previous_links
+                )
+            if before_runtime is not None:
+                earlier = {link.name: link for link in before_runtime.links}
+                current = {link.name: link for link in snapshot.links}
+                for device in previous.devices:
+                    if (
+                        device.id not in previous_links
+                        and device.id not in desired_links
+                    ):
+                        continue
+                    prior = earlier.get(device.name)
+                    now = current.get(device.name)
+                    # Speed and duplex can vary during ordinary carrier changes.
+                    keys = (
+                        "mac_address",
+                        "ethernet.autonegotiation",
+                        "ethernet.wake_on_lan",
+                    )
+                    old_properties, live_properties = (
+                        observed_properties(prior),
+                        observed_properties(now),
+                    )
+                    if any(
+                        old_properties.get(key) != live_properties.get(key)
+                        for key in keys
+                    ):
+                        raise RuntimeVerificationError(
+                            f"{device.name}: physical runtime changed across recovery"
+                        )
 
         def record() -> None:
             self.store.record_successful_apply(
@@ -533,6 +660,13 @@ class NetworkStateService:
                 },
             )
 
+        if before_runtime is not None:
+            _verify_physical_devices(
+                model,
+                before_runtime,
+                physical_ifindices,
+                previous_links | desired_links,
+            )
         self.warnings = activate_network(
             backend=self.backend,
             services=self.services,
@@ -546,6 +680,7 @@ class NetworkStateService:
             reload_timeout=self.reload_timeout,
             transition_plan=transition_plan,
         )
+        self.warnings.extend(physical_warnings)
 
     def apply(
         self,
@@ -559,16 +694,20 @@ class NetworkStateService:
             self._operation(ApplyOperationKind.APPLY) as progress,
         ):
             desired = load_network(self.paths)
-            candidate = plan_network(desired)
             self._require_current(desired.files)
             model = _resolve(desired)
-            baseline, transition_plan, risk = self._prepare_transition(
-                model, candidate, progress, confirmed=confirmed
+            candidate, baseline, transition_plan, risk = self._prepare_transition(
+                model, progress
             )
             if risk.requires_confirmation and not confirmed:
                 raise NetworkRiskAcknowledgementRequired(risk)
             if report_risk is not None:
                 report_risk(risk)
+            self._require_current(desired.files)
+            if not progress.store_ready:
+                progress.store_ready = self.store.preflight(
+                    NETWORK_DOMAIN, initialize=True
+                )
             revision = self.history.snapshot(
                 desired.files, "apply network desired state"
             )
@@ -590,6 +729,21 @@ class NetworkStateService:
         desired_revision = self.history.revision_for_contents(files)
         applied = self.store.get_domain_state(NETWORK_DOMAIN)
         last_outcome = self.store.get_last_apply_outcome(NETWORK_DOMAIN)
+        baseline = self._applied_baseline(applied) if applied is not None else None
+        links = recorded_links(baseline.artifacts if baseline else {})
+        devices: tuple[DeviceStatus, ...] = ()
+        observation_error = None
+        try:
+            model = _resolve(desired_from_files(files, "current network configuration"))
+            devices = describe_devices(
+                model,
+                baseline.model if baseline else None,
+                self.inspector.inspect(self._inspection_timeout),
+                links,
+                self.paths.networkd_path,
+            )
+        except (ConfigurationError, RuntimeVerificationError, ValueError) as error:
+            observation_error = str(error)
         if applied is None:
             return NetworkStatus(
                 NetworkStatusKind.NOT_YET_APPLIED,
@@ -597,10 +751,13 @@ class NetworkStateService:
                 None,
                 (),
                 last_outcome,
+                devices=devices,
+                observation_error=observation_error,
             )
         delegation = None
         if any(self.services.owns(name) for name in applied.artifact_hashes):
-            delegation = self.services.observe(self._applied_artifacts(applied))
+            assert baseline is not None
+            delegation = self.services.observe(baseline.artifacts)
         if desired_revision != applied.revision:
             matches = desired_revision is None and self.history.contents_match(
                 applied.revision, files
@@ -613,15 +770,45 @@ class NetworkStateService:
                     (),
                     last_outcome,
                     delegation,
+                    devices,
+                    observation_error,
                 )
             desired_revision = applied.revision
         drift = self._drift(applied.artifact_hashes)
         if drift:
             kind = NetworkStatusKind.DRIFT_DETECTED
-        elif self._regenerated(files, applied):
+        elif self._regenerated(
+            files, applied, {key: value[1] for key, value in links.items()}
+        ):
             kind = NetworkStatusKind.RECONCILIATION_PENDING
         else:
-            kind = NetworkStatusKind.IN_SYNC
+            link_states = {
+                state
+                for device in devices
+                for state in (
+                    device.activation,
+                    *(setting.state for setting in device.settings),
+                )
+            }
+            if LinkSettingState.FAILED in link_states:
+                kind = NetworkStatusKind.LINK_VERIFICATION_FAILED
+            elif LinkSettingState.PENDING_ACTIVATION in link_states:
+                kind = NetworkStatusKind.LINK_ACTIVATION_PENDING
+            elif LinkSettingState.UNKNOWN in link_states or (
+                observation_error
+                and baseline is not None
+                and any(
+                    isinstance(device.settings, PhysicalSettings)
+                    and (
+                        device.settings.manages_link
+                        or device.settings.enabled is not None
+                    )
+                    for device in baseline.model.devices
+                )
+            ):
+                kind = NetworkStatusKind.LINK_UNVERIFIED
+            else:
+                kind = NetworkStatusKind.IN_SYNC
         return NetworkStatus(
             kind,
             desired_revision,
@@ -629,15 +816,21 @@ class NetworkStateService:
             drift,
             last_outcome,
             delegation,
+            devices,
+            observation_error,
         )
 
     def _regenerated(
-        self, files: Mapping[str, bytes], applied: AppliedDomainState
+        self,
+        files: Mapping[str, bytes],
+        applied: AppliedDomainState,
+        identities: Mapping[str, EthernetIdentity],
     ) -> bool:
         """Whether this Kavernis would generate other artifacts for the same YAML."""
         try:
             candidate = plan_network(
-                desired_from_files(dict(files), "current network configuration")
+                desired_from_files(dict(files), "current network configuration"),
+                identities,
             )
         except (ConfigurationError, ValueError):
             return False
@@ -691,16 +884,15 @@ class NetworkStateService:
                 if filename in history_files
             }
             desired = desired_from_files(files, f"revision {revision}")
-            candidate = plan_network(desired)
             model = _resolve(desired)
-            baseline, transition_plan, risk = self._prepare_transition(
-                model, candidate, progress, confirmed=confirmed
+            candidate, baseline, transition_plan, risk = self._prepare_transition(
+                model, progress
             )
             # Do not overwrite an uncommitted desired state during recovery. Its
             # exact bytes and optional-resource presence become a normal immutable
             # desired-state revision, never an applied-state revision.
             outgoing = desired_from_files(previous, "current network configuration")
-            plan_network(outgoing)
+            _resolve(outgoing)
             if risk.requires_confirmation and not confirmed:
                 raise NetworkRiskAcknowledgementRequired(risk)
             if report_risk is not None:
@@ -714,6 +906,10 @@ class NetworkStateService:
                 for filename, contents in files.items()
             }
             self._require_current(previous)
+            if not progress.store_ready:
+                progress.store_ready = self.store.preflight(
+                    NETWORK_DOMAIN, initialize=True
+                )
             progress.phase = "rollback desired-state replacement"
             try:
                 progress.desired_changed = True
@@ -795,6 +991,30 @@ def _resolve(desired: NetworkDesiredState) -> NetworkModel:
     )
 
 
+def _verify_physical_devices(
+    model: NetworkModel,
+    snapshot: NetworkRuntimeSnapshot,
+    ifindices: Mapping[str, int],
+    bindings: Mapping[str, tuple[str, EthernetIdentity]],
+) -> None:
+    observed = {link.name: link for link in snapshot.links}
+    for device in model.devices:
+        expected_index, binding = ifindices.get(device.name), bindings.get(device.id)
+        if expected_index is None and binding is None:
+            continue
+        link = observed.get(device.name)
+        if link is None or (
+            expected_index is not None and link.ifindex != expected_index
+        ):
+            raise RuntimeVerificationError(
+                f"{device.name}: physical link disappeared or changed identity"
+            )
+        if binding is not None and EthernetIdentity.observe(link) != binding[1]:
+            raise RuntimeVerificationError(
+                f"{device.name}: physical Ethernet identity changed"
+            )
+
+
 def _read_desired_files(paths: Mapping[str, Path]) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for filename, path in paths.items():
@@ -840,9 +1060,12 @@ def load_network(paths: NetworkStatePaths) -> NetworkDesiredState:
     return desired_from_files(files, "network configuration")
 
 
-def plan_network(desired: NetworkDesiredState) -> NetworkCandidate:
+def plan_network(
+    desired: NetworkDesiredState,
+    ethernet_identities: Mapping[str, EthernetIdentity] | None = None,
+) -> NetworkCandidate:
     """Resolve complete network intent and generate a validated candidate."""
-    return build_candidate(_resolve(desired))
+    return build_candidate(_resolve(desired), ethernet_identities)
 
 
 def _notices(candidate: NetworkCandidate) -> tuple[NetworkNotice, ...]:

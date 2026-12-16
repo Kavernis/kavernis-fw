@@ -174,8 +174,8 @@ def test_confirmed_apply_still_validates_native_candidate(
     monkeypatch.setattr(cli, "_state_service", lambda: state)
     monkeypatch.setattr(
         core,
-        "plan_network",
-        lambda _: NetworkCandidate(
+        "build_candidate",
+        lambda *_: NetworkCandidate(
             networkd.NetworkdConfiguration({"unsafe.network": "[Network]\n"})
         ),
     )
@@ -547,14 +547,14 @@ def test_external_change_during_planning_aborts_before_snapshot_or_apply(
 ):
     state = service(tmp_path)
     write_desired(state.paths.interfaces_path.parent)
-    original = core.plan_network
+    original = core.build_candidate
 
-    def plan(desired):
-        candidate = original(desired)
+    def plan(*arguments):
+        candidate = original(*arguments)
         state.paths.routing_path.unlink()
         return candidate
 
-    monkeypatch.setattr(core, "plan_network", plan)
+    monkeypatch.setattr(core, "build_candidate", plan)
     with pytest.raises(core.DesiredStateChangedError):
         state.apply(confirmed=True)
     assert not state.paths.history_path.exists()
