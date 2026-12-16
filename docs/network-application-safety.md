@@ -227,10 +227,10 @@ the next initialization event.
 The applied receipt records durable installation and verified networkd
 activation. It can coexist with pending or unobservable Ethernet runtime
 activation. A detected activation failure during the transaction leaves the
-prior receipt in place. Recovery restores exact pre-transaction files;
-rollback restores the requested YAML and runs the normal pipeline. Neither
-operation can undo a concurrent udev event or guarantee immediate
-restoration of carrier, leases or remote connectivity.
+prior receipt in place. Recovery restores exact pre-transaction files.
+Rollback restores the requested YAML and runs the normal pipeline.
+An intervening udev event may leave its live settings in place, and carrier,
+leases or remote connectivity may take additional time to return.
 
 ## Supported and rejected transitions
 

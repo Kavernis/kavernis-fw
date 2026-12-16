@@ -97,7 +97,7 @@ def test_apply_network_uses_one_network_transaction(
     assert cli.main(["apply", "network", *(["--confirm"] if confirm else [])]) == 0
     assert applied == [confirm]
     assert (
-        "Configuration activation and static runtime verified"
+        "Networkd activation and required static runtime verified"
         in capsys.readouterr().out
     )
 

@@ -58,7 +58,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     for name, help_text in (
         ("plan", "generate and validate configuration without applying it"),
         ("apply", "generate, validate, and apply configuration"),
-        ("status", "show desired, applied, and artifact state"),
+        ("status", "show desired, applied, and observed network state"),
         ("history", "show desired-state revision history"),
     ):
         command = action.add_parser(name, help=help_text, allow_abbrev=False)
@@ -301,8 +301,8 @@ def _print_activation_summary(
     candidate: NetworkCandidate, warnings: Sequence[str]
 ) -> None:
     print(
-        "Configuration activation and static runtime verified; "
-        "dynamic acquisition and connectivity are not verified."
+        "Networkd activation and required static runtime verified. "
+        "Use status network for link and lease observations."
     )
     if candidate.delegation is not None:
         print("DHCPv6-PD client activated. Use status network for lease and RA state.")
