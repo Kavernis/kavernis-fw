@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -127,8 +128,16 @@ def test_ethernet_selection_activation_and_release(dedicated_nic):
     state.apply(confirmed=True)
     enabled_revision = report(state).applied_revision
     assert observed(state).admin_up is True
-    assert observed(state).carrier is True
-    assert observed(state).kernel_operstate == "UP"
+    # Administrative activation completes before the emulated PHY negotiates.
+    deadline = time.monotonic() + 8
+    active = observed(state)
+    while (active.carrier is not True or active.kernel_operstate != "UP") and (
+        time.monotonic() < deadline
+    ):
+        time.sleep(0.1)
+        active = observed(state)
+    assert active.carrier is True
+    assert active.kernel_operstate == "UP"
     write(state, nic.name, enabled=False, mac_address=CUSTOM)
     with pytest.raises(NetworkRiskAcknowledgementRequired):
         state.apply()
