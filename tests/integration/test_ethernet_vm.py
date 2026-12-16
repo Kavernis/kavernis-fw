@@ -121,16 +121,16 @@ def reinitialize_udev(name):
     command("udevadm", "trigger", "--action=add", "--settle", f"/sys/class/net/{name}")
 
 
-def clean(state, name):
+def clean(state, name, device_id=FIXTURE, permanent=PERMANENT):
     directory = state.paths.networkd_path
-    for path in directory.glob(f"10-kavernis-{FIXTURE}.*"):
+    for path in directory.glob(f"10-kavernis-{device_id}.*"):
         path.unlink()
-    for path in directory.glob(f"10-kavernis-{FIXTURE}-*.link"):
+    for path in directory.glob(f"10-kavernis-{device_id}-*.link"):
         path.unlink()
     command("networkctl", "reload")
     command("ip", "link", "set", name, "down")
     reinitialize_udev(name)
-    command("ip", "link", "set", name, "address", PERMANENT)
+    command("ip", "link", "set", name, "address", permanent)
 
 
 @pytest.fixture
@@ -297,6 +297,8 @@ def test_replacement_refusal_then_release_and_missing_nic_retirement(production_
     try:
         command("ip", "link", "set", spare.name, "name", nic.name)
         try:
+            reinitialize_udev(nic.name)
+            assert kernel_link(state, nic.name).link_file.endswith("/99-default.link")
             command("ip", "link", "set", nic.name, "up")
             command("networkctl", "reload")
             replacement = kernel_link(state, nic.name)
@@ -650,13 +652,41 @@ def test_native_recovery_distinguishes_ethtool_loss_from_a_known_change(
 @pytest.mark.skipif(PHASE is None, reason="two-phase Ethernet reboot scenario")
 def test_ethernet_reboot():
     state, nic = setup(PERSISTENT, Path("/etc/systemd/network"))
+    _, spare = setup(PERSISTENT, state.paths.networkd_path, SPARE_MAC)
+    spare_id = f"{FIXTURE}-spare"
     marker = PERSISTENT / "boot-id"
     if PHASE == "prepare":
         PERSISTENT.mkdir()
         assert not state.backend.installed_artifacts(state.paths.networkd_path)
         write(state, nic.name, enabled=False, mac_address=CUSTOM)
+        desired = yaml.safe_load(state.paths.devices_path.read_text())
+        spare_config = {"id": spare_id, "type": "physical", "name": spare.name}
+        desired["devices"].append(
+            spare_config
+            | {
+                "enabled": False,
+                "mac_address": "02:4b:56:00:00:04",
+                "ethernet": {
+                    "autonegotiation": False,
+                    "speed": 100,
+                    "duplex": "full",
+                    "wake_on_lan": False,
+                },
+            }
+        )
+        state.paths.devices_path.write_text(yaml.safe_dump(desired))
         state.apply(confirmed=True)
-        assert report(state).kind is NetworkStatusKind.LINK_ACTIVATION_PENDING
+        reinitialize_udev(spare.name)
+        assert kernel_link(state, spare.name).mac_address == "02:4b:56:00:00:04"
+        desired["devices"][-1] = spare_config
+        state.paths.devices_path.write_text(yaml.safe_dump(desired))
+        state.apply(confirmed=True)
+        status = report(state)
+        assert status.kind is NetworkStatusKind.LINK_ACTIVATION_PENDING
+        released = next(device for device in status.devices if device.id == spare_id)
+        assert released.installed_link is None and not released.settings
+        assert released.observed.mac_address == "02:4b:56:00:00:04"
+        assert released.activation is LinkSettingState.PENDING_ACTIVATION
         marker.write_text(BOOT_ID.read_text())
     else:
         try:
@@ -669,6 +699,14 @@ def test_ethernet_reboot():
             )
             assert Path(nic.link_file).parent == state.paths.networkd_path
             assert kernel_link(state, management_name()).admin_up is True
-            assert report(state).kind is NetworkStatusKind.IN_SYNC
+            status = report(state)
+            assert status.kind is NetworkStatusKind.IN_SYNC
+            released = next(
+                device for device in status.devices if device.id == spare_id
+            )
+            assert released.installed_link is None and not released.settings
+            assert released.activation is None
+            assert released.observed.link_file.endswith("/99-default.link")
         finally:
             clean(state, nic.name)
+            clean(state, spare.name, spare_id, SPARE_MAC)
