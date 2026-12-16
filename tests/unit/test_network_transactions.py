@@ -12,6 +12,7 @@ import pytest
 from kavernis import cli
 from kavernis.backends import networkd
 from kavernis.core import network as core
+from kavernis.core.network_candidate import NetworkCandidate
 from kavernis.state.history import HistoryError
 from kavernis.state.sqlite import StateStoreError
 from network_helpers import service, write_desired
@@ -174,7 +175,9 @@ def test_confirmed_apply_still_validates_native_candidate(
     monkeypatch.setattr(
         core,
         "plan_network",
-        lambda _: networkd.NetworkdConfiguration({"unsafe.network": "[Network]\n"}),
+        lambda _: NetworkCandidate(
+            networkd.NetworkdConfiguration({"unsafe.network": "[Network]\n"})
+        ),
     )
 
     assert cli.main(["apply", "network", "--confirm"]) == 1

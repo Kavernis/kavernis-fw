@@ -557,6 +557,8 @@ class NetworkBackend(Protocol):
         self, expected_hashes: Mapping[str, str], directory: Path
     ) -> tuple[ArtifactDrift, ...]: ...
 
+    def installed_artifacts(self, directory: Path) -> dict[str, bytes]: ...
+
     def reconfigure_link(self, ifindex: int, timeout: float) -> None: ...
 
     def activate(
@@ -601,6 +603,9 @@ class SystemdNetworkdBackend:
     ) -> tuple[ArtifactDrift, ...]:
         return inspect_artifact_drift(expected_hashes, directory)
 
+    def installed_artifacts(self, directory: Path) -> dict[str, bytes]:
+        return installed_artifacts(directory)
+
     def reconfigure_link(self, ifindex: int, timeout: float) -> None:
         NativeNetworkdOperations(timeout).reconfigure(ifindex)
 
@@ -641,6 +646,8 @@ class NetworkTemplateContext:
     dhcp: str | None
     dhcp_v4: "DHCPv4TemplateContext | None"
     ipv6_accept_ra: str | None
+    pd_upstream: bool
+    pd_link: bool
     link_local_addressing: str | None
     vlans: tuple[str, ...]
     bridge: str | None
@@ -947,6 +954,14 @@ def _recover(
     return "; ".join([*details, "required static runtime restoration verified"])
 
 
+def installed_artifacts(directory: Path) -> dict[str, bytes]:
+    """The Kavernis-owned networkd files currently on the host."""
+    try:
+        return _managed_files_bytes(directory)
+    except OSError as error:
+        raise NetworkdApplyError(f"cannot read managed artifacts: {error}") from error
+
+
 def artifact_hashes(candidate: NetworkdConfiguration) -> dict[str, str]:
     """Return deterministic SHA-256 hashes for a validated managed candidate."""
     validate(candidate)
@@ -1061,6 +1076,9 @@ def _validate_network(filename: str, content: str) -> None:
         r"(?:LinkLocalAddressing=(?:no|ipv6)\n)?"
         r"(?:VLAN=[A-Za-z0-9_.-]{1,15}\n)*"
         r"(?:Bridge=[A-Za-z0-9_.-]{1,15}\n)?"
+        r"(?:DHCPPrefixDelegation=no\nIPv6SendRA=no\nIPv6Forwarding=yes\n)?"
+        r"(?:\n\[IPv6AcceptRA\]\nDHCPv6Client=no\n"
+        r"UseAutonomousPrefix=no\nUseDNS=no\nUseDomains=no\n)?"
         r"(?:\n\[DHCPv4\]\nUseHostname=(?:yes|no)\n"
         r"SendHostname=(?:yes|no)\nUseDNS=(?:yes|no)\n"
         r"UseRoutes=(?:yes|no)\nUseNTP=(?:yes|no)\n(?:RouteMetric=[0-9]+\n)?)?"
@@ -1133,14 +1151,18 @@ def _render_network(
 
     dhcp: str | None = "no"
     dhcp_v4: DHCPv4TemplateContext | None = None
-    if (
-        addressing.ipv4.mode is IPv4AddressMode.DHCP
-        and addressing.ipv6.mode is IPv6AddressMode.DHCP6
-    ):
+    pd_upstream = addressing.ipv6.delegation is not None
+    pd_downstream = addressing.ipv6.mode is IPv6AddressMode.DELEGATED
+    if pd_upstream:
+        ipv6_accept_ra = "yes"
+    elif pd_downstream:
+        ipv6_accept_ra = "no"
+    networkd_dhcp6 = addressing.ipv6.mode is IPv6AddressMode.DHCP6 and not pd_upstream
+    if addressing.ipv4.mode is IPv4AddressMode.DHCP and networkd_dhcp6:
         dhcp = "yes"
     elif addressing.ipv4.mode is IPv4AddressMode.DHCP:
         dhcp = "ipv4"
-    elif addressing.ipv6.mode is IPv6AddressMode.DHCP6:
+    elif networkd_dhcp6:
         dhcp = "ipv6"
 
     if addressing.ipv4.mode is IPv4AddressMode.DHCP:
@@ -1168,6 +1190,8 @@ def _render_network(
         dhcp=dhcp,
         dhcp_v4=dhcp_v4,
         ipv6_accept_ra=ipv6_accept_ra,
+        pd_upstream=pd_upstream,
+        pd_link=pd_upstream or pd_downstream,
         link_local_addressing=link_local_addressing,
         vlans=tuple(vlans),
         bridge=bridge,

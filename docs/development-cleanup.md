@@ -9,11 +9,15 @@ interface split also need to provision the current layout from one of the
 [complete examples](../configs/examples).
 
 An existing applied revision with scalar addresses cannot be read by the new
-release. Native artifacts from the earlier renderer also differ from the
-candidate, including on installations with only dynamic addressing. Because
-normal apply reconstructs the previous successful baseline, a development
-upgrade requires a fresh operational baseline. Use a disposable installation
-or plan a controlled cutover on the development appliance.
+release: the baseline model is parsed from the applied revision's YAML, and a
+change of the YAML schema is a deliberate break. A newer renderer alone is not:
+the baseline holds the exact bytes recorded at apply time (state schema 3), so
+different generated artifacts from the same YAML appear as an ordinary plan,
+never as an unreadable baseline. State written before schema 3 holds hashes only
+and is adopted from the host while every installed file still matches. A
+development upgrade across a YAML schema change requires a fresh operational
+baseline. Use a disposable installation or plan a controlled cutover on the
+development appliance.
 
 1. Arrange console or out-of-band access and a maintenance window. Stop
    automated Kavernis invocations and configuration-management writers.

@@ -41,6 +41,9 @@ Results are observations of specific campaigns, not guarantees.
 | --- | --- | --- |
 | Before the link-identity and transaction-ownership hardening | Debian 13 (Trixie), systemd-networkd 257, disposable VM | 13 of 13 passed: 7 normal lifecycle, 3 structural recovery, 3 transactional recovery |
 | `b6fac1d`, including link-identity hardening, multiple addresses and configurable MTU | Debian 13, systemd-networkd 257.13, Linux 6.12.121, disposable libvirt VM | 27 passed, 0 skipped |
+| `f89e007`, first expanded PD campaign | Debian 13, systemd-networkd 257.13, Linux 6.12.121, dhcpcd 10.1.0, radvd 2.20 | 47 passed, 3 fixture failures, 2 reboot phases deferred |
+| `53afb53`, expanded standard campaign after fixture fixes | Same Debian 13 platform, fresh disposable libvirt overlay | 50 passed, 2 reboot phases deferred |
+| `f64d8d8`, DHCPv6-PD reboot scenario | Same Debian 13 platform, real reboot of a disposable libvirt guest | Both phases passed |
 
 Record a new row only from a campaign's own report directory, with the tested
 revision from `reports/metadata.json`. The cases and what each one exercises
@@ -169,7 +172,8 @@ reports/junit.xml
 reports/network-before.json
 reports/network-after.json
 reports/networkd-journal.log
-reports/metadata.json         revision, Debian/kernel/systemd versions and result
+reports/dhcpv6-pd-journal.log
+reports/metadata.json         revision, platform/package versions and result
 ```
 
 The guest returns pytest's actual nonzero status even if diagnostic collection
@@ -210,6 +214,71 @@ no pre-existing fixture links, no existing Kavernis artifacts, and all Python
 dependencies before it creates the marker file. It must not be used to bypass
 the existing test guards.
 
+## DHCPv6-PD campaign
+
+The golden-image preparation installs `dhcpcd` (which includes the client
+through `dhcpcd-base`), `radvd`, and `dnsmasq-base`. It disables the stock
+dhcpcd and radvd services so the campaign can exercise boot-time conflicts
+deliberately. Rebuild older images or install these packages and disable the
+stock services in a fresh disposable overlay. The PD tests use two guest-local network namespaces for
+the simulated ISP and LAN client and distinct veth and VLAN links
+(`tests/integration/pd_topology.py`). They use dnsmasq for DHCPv4, radvd for the
+fake upstream RA, and a small DHCPv6 responder (`pd_test_server.py`) that records
+requested DUIDs, IAs and prefix hints and lets the tests change delegated prefixes
+and lifetimes, add a Prefix Exclude, an invalid prefix, raw option bytes or a
+failure status, and stay silent for chosen message types. The client namespace
+captures the Router Advertisements it really receives (`ra_capture.py`), so the
+prefix lifetimes asserted are the ones on the wire. The router runs real
+networkd, dhcpcd, radvd and the three Kavernis units. The management link remains
+outside the test topology. Nothing in the Kavernis units is replaced by a fake.
+
+The campaign covers:
+
+| Area | Cases |
+| --- | --- |
+| Acquisition | one `/64`; several VLANs; a `/56` and a `/60`; several prefixes in one IA; several IAs; a partial reply; IA_NA together with IA_PD |
+| Renewal and renumbering | renew, rebind, a replaced prefix (the old prefix is seen deprecated on the wire, the new one is announced), expiry when the server goes silent |
+| Interruptions | ISP carrier loss; dhcpcd stopped; **dhcpcd killed with SIGKILL** (addresses and radvd untouched, same DUID, Rebind afterwards); radvd restarted alone; networkd restarted; one LAN flapped without any change on the other LANs |
+| Convergence | a LAN link created late; a delayed DAD (the prefix is announced once DAD ends, with no renewal due); concurrent WAN, LAN and service events end in one consistent state without duplicate addresses |
+| Runtime state | the state file deleted and then corrupted while running; the units converge and radvd never restarts |
+| Replies | an invalid prefix and garbage options next to valid ones; Prefix Exclude; a refused association |
+| Identity | the DUID on the wire for `ll`, `llt`, `auto`, `uuid` and `raw`, stable across a restart; a replaced WAN MAC changes the `ll` DUID and the first message is a Solicit, never a Rebind of the old lease |
+| Services | `dhcpcd.service` or `radvd.service` enabled for the next boot blocks the apply and is not touched |
+| Transactions | an acknowledgement is required; a failed recording and a failed client start both restore the previous services; the configuration removed for good withdraws every address, deprecates the prefix on the wire and collects the lease directory; a Kavernis update that changes the generated script restarts the services without renumbering |
+| Invariants | renewals, flaps and restarts never change the desired YAML, Git history or the applied receipts; IPv4 on the WAN keeps working |
+
+A full reboot cannot happen inside one pytest run. `test_pd_reboot_vm.py` is a
+two-phase scenario you run from a source checkout on persistent storage in
+the disposable guest. It uses the persistent golden-image sentinel across
+the reboot. The standard runner’s marker lives in `/run`.
+
+```bash
+sudo env KAVERNIS_PD_REBOOT_PHASE=prepare KAVERNIS_DISPOSABLE_NETWORKD_VM=1 \
+    pytest -q tests/integration/test_pd_reboot_vm.py
+sudo systemctl reboot
+# after the guest is back:
+sudo env KAVERNIS_PD_REBOOT_PHASE=verify KAVERNIS_DISPOSABLE_NETWORKD_VM=1 \
+    pytest -q tests/integration/test_pd_reboot_vm.py
+```
+
+The fixture keeps its networkd files in the persistent
+`/usr/local/lib/systemd/network` directory and uses the same test WAN MAC in
+both phases. It verifies a changed boot ID, systemd retries before the WAN
+appears, a Rebind under the same DUID, and the reconciler and radvd returning
+on their own. Teardown removes the fixture's files and services.
+[Debian systemd.network(5)](https://manpages.debian.org/trixie/systemd/systemd.network.5.en.html)
+
+The pure parts of these fixtures (what the fake ISP encodes, what the capture
+decodes) are unit tested offline in `tests/unit/test_vm_helpers.py`, so a wrong
+encoding cannot make a native test pass for the wrong reason.
+
+The expanded campaign ran on 2026-12-15. The standard run at `53afb53`
+passed all 50 cases in one boot. Separate invocations at `f64d8d8` passed
+both reboot phases and verified the boot ID changed. The revisions use
+the same native test fixtures and application code. The run exercises a
+controlled ISP responder in the guest. Commercial ISP interoperability
+requires a physical test.
+
 ## CI use and limitations
 
 This is suitable for a self-hosted CI runner with KVM/libvirt access: prebuild
@@ -220,7 +289,7 @@ so they should run unit/static checks while a self-hosted Debian 13 runner runs
 this campaign.
 
 The harness does not build an image from scratch, create a libvirt network,
-test DHCP server behavior, or make qemu-guest-agent mandatory. It needs a
+or make qemu-guest-agent mandatory. It needs a
 cloud-init-capable image and DHCP leases visible to libvirt. Native results
 must be reported only after an actual campaign has produced its report
 directory; see [Validation status](#validation-status) for what has been run.

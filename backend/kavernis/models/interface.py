@@ -2,6 +2,8 @@ from dataclasses import dataclass
 from enum import Enum
 from ipaddress import IPv4Interface, IPv6Interface
 
+from kavernis.models.prefix_delegation import PrefixDelegation
+
 
 class IPv4AddressMode(Enum):
     STATIC = "static"
@@ -12,6 +14,7 @@ class IPv4AddressMode(Enum):
 class IPv6AddressMode(Enum):
     STATIC = "static"
     DHCP6 = "dhcp6"
+    DELEGATED = "delegated"
     SLAAC = "slaac"
     DISABLED = "disabled"
 
@@ -80,6 +83,8 @@ class IPv4Settings:
 class IPv6Settings:
     mode: IPv6AddressMode
     addresses: tuple[IPv6Interface, ...] = ()
+    delegation: PrefixDelegation | None = None
+    router_advertisements: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, IPv6AddressMode):
@@ -92,6 +97,10 @@ class IPv6Settings:
             raise ValueError("duplicate static IPv6 address")
         if (self.mode is IPv6AddressMode.STATIC) != (bool(self.addresses)):
             raise ValueError("static IPv6 requires addresses; other modes forbid it")
+        if self.delegation is not None and self.mode is not IPv6AddressMode.DHCP6:
+            raise ValueError("IPv6 prefix delegation requests require dhcp6 mode")
+        if self.router_advertisements and self.mode is not IPv6AddressMode.DELEGATED:
+            raise ValueError("IPv6 router advertisements require delegated mode")
 
 
 @dataclass(frozen=True)

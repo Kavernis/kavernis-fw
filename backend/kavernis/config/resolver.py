@@ -1,5 +1,7 @@
 """Convert typed configuration into immutable network intent."""
 
+from hashlib import sha256
+
 from kavernis.config.addressing import IPv4Config, IPv6Config
 from kavernis.config.gateways import GatewayConfig
 from kavernis.config.network import (
@@ -27,10 +29,18 @@ from kavernis.models.interface import (
     NetworkInterface,
 )
 from kavernis.models.network import NetworkModel
+from kavernis.models.prefix_delegation import (
+    DelegatedSubnet,
+    Duid,
+    PrefixAssociation,
+    PrefixDelegation,
+)
 from kavernis.models.routing import Gateway, Route, RoutingModel
 
 
-def resolve_addressing(ipv4: IPv4Config, ipv6: IPv6Config) -> InterfaceAddressing:
+def resolve_addressing(
+    ipv4: IPv4Config, ipv6: IPv6Config, interface_id: str = ""
+) -> InterfaceAddressing:
     return InterfaceAddressing(
         IPv4Settings(
             IPv4AddressMode(ipv4.mode.value),
@@ -46,7 +56,41 @@ def resolve_addressing(ipv4: IPv4Config, ipv6: IPv6Config) -> InterfaceAddressin
             if ipv4.mode.value == "dhcp"
             else None,
         ),
-        IPv6Settings(IPv6AddressMode(ipv6.mode.value), ipv6.addresses),
+        IPv6Settings(
+            IPv6AddressMode(ipv6.mode.value),
+            ipv6.addresses,
+            _resolve_delegation(ipv6, interface_id) if ipv6.delegations else None,
+            ipv6.router_advertisements,
+        ),
+    )
+
+
+def _resolve_delegation(ipv6: IPv6Config, interface_id: str) -> PrefixDelegation:
+    if sum(ia.iaid is None for ia in ipv6.delegations) > 1:
+        raise ValueError(f"interface {interface_id}: specify IAIDs for additional IAs")
+    automatic = int.from_bytes(sha256(interface_id.encode()).digest()[:4], "big")
+    associations = [
+        PrefixAssociation(
+            ia.iaid if ia.iaid is not None else automatic,
+            ia.requested_prefix_length,
+            tuple(
+                DelegatedSubnet(
+                    sub.interface, sub.sla_id, sub.prefix_length, sub.suffix
+                )
+                for sub in sorted(ia.subnets, key=lambda value: value.interface)
+            ),
+        )
+        for ia in ipv6.delegations
+    ]
+    return PrefixDelegation(
+        ipv6.prefix_only,
+        Duid(
+            ipv6.duid.type,
+            bytes.fromhex(ipv6.duid.value.replace(":", ""))
+            if ipv6.duid.value
+            else None,
+        ),
+        tuple(sorted(associations, key=lambda ia: ia.iaid)),
     )
 
 
@@ -76,7 +120,9 @@ def resolve_network(
     return NetworkModel(
         tuple(resolved),
         tuple(
-            NetworkInterface(i.id, i.name, i.device, resolve_addressing(i.ipv4, i.ipv6))
+            NetworkInterface(
+                i.id, i.name, i.device, resolve_addressing(i.ipv4, i.ipv6, i.id)
+            )
             for i in interfaces.interfaces
         ),
         resolve_routing(routing.gateways, routing.routes),

@@ -1,0 +1,32 @@
+version: 2
+
+interfaces:
+  - id: wan
+    name: WAN
+    device: wan-nic
+    ipv4:
+      mode: dhcp
+    ipv6:
+      mode: dhcp6
+      prefix_only: true
+      duid:
+        type: ll
+      delegations:
+        - iaid: 0
+          requested_prefix_length: 64
+          subnets:
+            - interface: users
+              sla_id: 0
+              prefix_length: 64
+              suffix: 0
+
+  - id: users
+    name: Users
+    device: users-vlan
+    ipv4:
+      mode: static
+      addresses:
+        - 192.168.10.1/24
+    ipv6:
+      mode: delegated
+      router_advertisements: true

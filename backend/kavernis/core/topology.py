@@ -116,6 +116,7 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
                     f"interface {interface.id}: IPv6 requires an MTU "
                     f"of at least {MIN_IPV6_MTU}"
                 )
+    _validate_delegation(model)
     _validate_routing(model)
     return replace(
         model,
@@ -127,6 +128,71 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
             routes=tuple(sorted(model.routing.routes, key=lambda item: item.id)),
         ),
     )
+
+
+def _validate_delegation(model: NetworkModel) -> None:
+    interfaces = {interface.id: interface for interface in model.interfaces}
+    devices = {device.id: device for device in model.devices}
+    upstreams = [
+        interface
+        for interface in model.interfaces
+        if interface.addressing.ipv6.delegation is not None
+    ]
+    if len(upstreams) > 1:
+        raise ValueError("DHCPv6-PD supports one upstream interface per appliance")
+    assigned: set[str] = set()
+    for upstream in upstreams:
+        if not isinstance(devices[upstream.device].settings, PhysicalSettings):
+            raise ValueError(
+                f"interface {upstream.id}: DHCPv6-PD requires a physical WAN"
+            )
+        delegation = upstream.addressing.ipv6.delegation
+        assert delegation is not None
+        iaids: set[int] = set()
+        for association in delegation.associations:
+            label = f"interface {upstream.id} IA_PD {association.iaid}"
+            if association.iaid in iaids:
+                raise ValueError(f"{label}: duplicate IAID")
+            iaids.add(association.iaid)
+            sla_ids: set[int] = set()
+            for subnet in association.subnets:
+                target = interfaces.get(subnet.interface)
+                if target is None:
+                    raise ValueError(
+                        f"{label}: downstream interface {subnet.interface} is unknown"
+                    )
+                if target.id == upstream.id:
+                    raise ValueError(f"{label}: self-delegation is unsupported")
+                if target.addressing.ipv6.mode is not IPv6AddressMode.DELEGATED:
+                    raise ValueError(
+                        f"{label}: downstream {target.id} requires ipv6.mode delegated"
+                    )
+                if target.id in assigned:
+                    raise ValueError(
+                        f"{label}: downstream {target.id} has multiple assignments"
+                    )
+                if subnet.sla_id in sla_ids:
+                    raise ValueError(f"{label}: duplicate SLA ID {subnet.sla_id}")
+                hint = association.requested_prefix_length
+                if (
+                    hint is not None
+                    and subnet.sla_id.bit_length() > subnet.prefix_length - hint
+                ):
+                    raise ValueError(
+                        f"{label}: SLA ID {subnet.sla_id} cannot fit the "
+                        "requested prefix"
+                    )
+                assigned.add(target.id)
+                sla_ids.add(subnet.sla_id)
+    for interface in model.interfaces:
+        if (
+            interface.addressing.ipv6.mode is IPv6AddressMode.DELEGATED
+            and interface.id not in assigned
+        ):
+            raise ValueError(
+                f"interface {interface.id}: no upstream delegation "
+                "assigns this interface"
+            )
 
 
 def _validate_routing(model: NetworkModel) -> None:

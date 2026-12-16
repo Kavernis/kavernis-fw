@@ -1,0 +1,31 @@
+version: 2
+
+devices:
+  - id: wan-nic
+    name: enp1s0f1
+    type: physical
+
+  - id: lan-trunk
+    name: enp2s0
+    type: physical
+
+  - id: users-vlan
+    name: users.10
+    type: vlan
+    vlan:
+      parent: lan-trunk
+      tag: 10
+
+  - id: iot-vlan
+    name: iot.20
+    type: vlan
+    vlan:
+      parent: lan-trunk
+      tag: 20
+
+  - id: servers-vlan
+    name: servers.30
+    type: vlan
+    vlan:
+      parent: lan-trunk
+      tag: 30

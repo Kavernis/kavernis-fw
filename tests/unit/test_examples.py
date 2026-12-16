@@ -29,6 +29,8 @@ def test_examples_cover_all_documented_variants():
         "dhcp",
         "dhcp-options",
         "dual-stack",
+        "pd-multiple",
+        "pd-single-64",
     }
     assert not list(Path("configs/examples").rglob("*.yml"))
     assert not (Path("configs/examples/vlans/network/routing.yaml")).exists()

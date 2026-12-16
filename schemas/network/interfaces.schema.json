@@ -47,6 +47,98 @@
       "title": "DHCPv4Config",
       "type": "object"
     },
+    "DelegatedSubnetConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "interface": {
+          "pattern": "^[a-z][a-z0-9-]*$",
+          "title": "Interface",
+          "type": "string"
+        },
+        "sla_id": {
+          "maximum": 4294967295,
+          "minimum": 0,
+          "title": "Sla Id",
+          "type": "integer"
+        },
+        "prefix_length": {
+          "const": 64,
+          "default": 64,
+          "title": "Prefix Length",
+          "type": "integer"
+        },
+        "suffix": {
+          "default": 1,
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "title": "Suffix",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "interface",
+        "sla_id"
+      ],
+      "title": "DelegatedSubnetConfig",
+      "type": "object"
+    },
+    "DuidConfig": {
+      "additionalProperties": false,
+      "else": {
+        "not": {
+          "required": [
+            "value"
+          ]
+        }
+      },
+      "if": {
+        "properties": {
+          "type": {
+            "const": "raw"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "properties": {
+        "type": {
+          "$ref": "#/$defs/DuidType",
+          "default": "auto"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2,129}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        }
+      },
+      "then": {
+        "required": [
+          "value"
+        ]
+      },
+      "title": "DuidConfig",
+      "type": "object"
+    },
+    "DuidType": {
+      "enum": [
+        "auto",
+        "ll",
+        "llt",
+        "uuid",
+        "raw"
+      ],
+      "title": "DuidType",
+      "type": "string"
+    },
     "IPv4Config": {
       "additionalProperties": false,
       "allOf": [
@@ -154,6 +246,61 @@
               "addresses"
             ]
           }
+        },
+        {
+          "else": {
+            "not": {
+              "required": [
+                "delegations"
+              ]
+            }
+          },
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "dhcp6"
+              }
+            }
+          }
+        },
+        {
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "duid"
+                  ]
+                },
+                {
+                  "required": [
+                    "prefix_only"
+                  ]
+                }
+              ]
+            }
+          },
+          "if": {
+            "required": [
+              "delegations"
+            ]
+          }
+        },
+        {
+          "else": {
+            "not": {
+              "required": [
+                "router_advertisements"
+              ]
+            }
+          },
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "delegated"
+              }
+            }
+          }
         }
       ],
       "properties": {
@@ -170,6 +317,27 @@
           "title": "Addresses",
           "type": "array",
           "uniqueItems": true
+        },
+        "delegations": {
+          "items": {
+            "$ref": "#/$defs/PrefixAssociationConfig"
+          },
+          "minItems": 1,
+          "title": "Delegations",
+          "type": "array"
+        },
+        "duid": {
+          "$ref": "#/$defs/DuidConfig"
+        },
+        "prefix_only": {
+          "default": true,
+          "title": "Prefix Only",
+          "type": "boolean"
+        },
+        "router_advertisements": {
+          "default": false,
+          "title": "Router Advertisements",
+          "type": "boolean"
         }
       },
       "required": [
@@ -182,6 +350,7 @@
       "enum": [
         "static",
         "dhcp6",
+        "delegated",
         "slaac",
         "disabled"
       ],
@@ -219,6 +388,52 @@
         "device"
       ],
       "title": "LogicalInterfaceConfig",
+      "type": "object"
+    },
+    "PrefixAssociationConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "iaid": {
+          "anyOf": [
+            {
+              "maximum": 4294967295,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Iaid"
+        },
+        "requested_prefix_length": {
+          "anyOf": [
+            {
+              "maximum": 64,
+              "minimum": 8,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Requested Prefix Length"
+        },
+        "subnets": {
+          "items": {
+            "$ref": "#/$defs/DelegatedSubnetConfig"
+          },
+          "minItems": 1,
+          "title": "Subnets",
+          "type": "array"
+        }
+      },
+      "required": [
+        "subnets"
+      ],
+      "title": "PrefixAssociationConfig",
       "type": "object"
     }
   },

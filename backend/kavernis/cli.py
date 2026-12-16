@@ -10,8 +10,9 @@ from collections.abc import Sequence
 from itertools import islice
 from pathlib import Path
 
+from kavernis.backends.dhcpv6_pd import PrefixDelegationError
 from kavernis.backends.network_runtime import RuntimeVerificationError
-from kavernis.backends.networkd import NetworkdApplyError, NetworkdConfiguration
+from kavernis.backends.networkd import NetworkdApplyError
 from kavernis.config.errors import ConfigurationError
 from kavernis.core.network import (
     NETWORK_DOMAIN,
@@ -22,14 +23,17 @@ from kavernis.core.network import (
     NetworkStatus,
     load_network,
 )
+from kavernis.core.network_candidate import NetworkCandidate
 from kavernis.core.network_risk import (
     NetworkApplyRisk,
+    NetworkNotice,
     NetworkRiskAcknowledgementRequired,
 )
 from kavernis.core.network_transition import (
     NetworkTransitionPlan,
     TransitionOperationKind,
 )
+from kavernis.models.delegation_view import ResolvedDelegation
 from kavernis.state.history import HistoryError
 from kavernis.state.lock import LockUnavailableError
 from kavernis.state.models import ApplyOutcomeKind
@@ -87,16 +91,13 @@ def main(arguments: Sequence[str] | None = None) -> int:
             candidate = service.rollback(
                 parsed.revision,
                 confirmed=parsed.confirm,
-                report_risk=_print_mtu_release_warnings,
+                report_risk=_report_risk,
             )
             print(
                 "Rolled back and applied "
                 f"{len(candidate.files)} systemd-networkd file(s)."
             )
-            print(
-                "Configuration activation and static runtime verified; "
-                "dynamic acquisition and connectivity are not verified."
-            )
+            _print_activation_summary(candidate, service.warnings)
         elif parsed.action == "edit":
             changed = service.edit_resource(
                 parsed.resource, _invoke_editor, _retry_invalid_edit
@@ -104,13 +105,10 @@ def main(arguments: Sequence[str] | None = None) -> int:
             print("Updated desired state." if changed else "No changes.")
         elif parsed.action == "apply":
             candidate = service.apply(
-                confirmed=parsed.confirm, report_risk=_print_mtu_release_warnings
+                confirmed=parsed.confirm, report_risk=_report_risk
             )
             print(f"Applied {len(candidate.files)} systemd-networkd file(s).")
-            print(
-                "Configuration activation and static runtime verified; "
-                "dynamic acquisition and connectivity are not verified."
-            )
+            _print_activation_summary(candidate, service.warnings)
         else:
             desired = load_network(service.paths)
             if parsed.action == "plan":
@@ -118,6 +116,8 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 _print_candidate(candidate, transition)
                 if risk.requires_confirmation:
                     _print_risk_warning(risk, ["apply", "network"])
+                else:
+                    _print_notices(risk)
             else:
                 if parsed.action == "status":
                     _print_status(service.status(desired.files))
@@ -141,6 +141,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
         ConfigurationError,
         HistoryError,
         NetworkdApplyError,
+        PrefixDelegationError,
         StateStoreError,
         RuntimeVerificationError,
         LockUnavailableError,
@@ -188,6 +189,12 @@ def _print_risk_warning(
             f"{before} -> {after}",
             file=sys.stderr,
         )
+    if any(change.service for change in risk.artifacts):
+        print(
+            "  Service identity, allocation or unit changes can interrupt IPv6 "
+            "and cause renumbering.",
+            file=sys.stderr,
+        )
     for change in risk.artifacts:
         if change.before is None:
             print(f"  Add {change.filename}", file=sys.stderr)
@@ -198,12 +205,17 @@ def _print_risk_warning(
             delta = difflib.unified_diff(
                 change.before.splitlines(), change.after.splitlines(), n=0, lineterm=""
             )
-            for line in islice(delta, 2, None):
+            # Service artifacts include program text; show only the first lines.
+            shown = islice(delta, 2, 22 if change.service else None)
+            for line in shown:
                 if not line.startswith("@@"):
                     print(f"    {line}", file=sys.stderr)
+            if change.service and next(delta, None) is not None:
+                print("    ... (further changes not shown)", file=sys.stderr)
     for item in risk.drift:
         print(f"  Artifact drift: {item.kind.value} {item.filename}", file=sys.stderr)
     _print_mtu_release_warnings(risk)
+    _print_notices(risk)
     retry = shlex.join(["kavernis", *command, "--confirm"])
     print(
         "\nWARNING: These changes may interrupt connectivity and cause a loss of "
@@ -212,6 +224,28 @@ def _print_risk_warning(
     )
     if refused:
         print("\nNo changes applied.", file=sys.stderr)
+
+
+NOTICE_TEXT = {
+    NetworkNotice.DELEGATED_PREFIX_EXPOSURE: (
+        "NOTICE: DHCPv6 prefix delegation gives the delegated LANs globally "
+        "routable IPv6 prefixes. Without a filtering policy suited to your network, "
+        "devices on those LANs can be reachable from external networks. Kavernis "
+        "does not configure packet filtering for them yet; the configuration is "
+        "not blocked."
+    ),
+}
+
+
+def _print_notices(risk: NetworkApplyRisk) -> None:
+    for notice in risk.notices:
+        print(f"\n{NOTICE_TEXT[notice]}", file=sys.stderr)
+
+
+def _report_risk(risk: NetworkApplyRisk) -> None:
+    """Advice shown when an acknowledged or unchanged operation proceeds."""
+    _print_notices(risk)
+    _print_mtu_release_warnings(risk)
 
 
 def _print_mtu_release_warnings(risk: NetworkApplyRisk) -> None:
@@ -226,8 +260,47 @@ def _print_mtu_release_warnings(risk: NetworkApplyRisk) -> None:
             )
 
 
+def _print_activation_summary(
+    candidate: NetworkCandidate, warnings: Sequence[str]
+) -> None:
+    print(
+        "Configuration activation and static runtime verified; "
+        "dynamic acquisition and connectivity are not verified."
+    )
+    if candidate.delegation is not None:
+        print("DHCPv6-PD client activated. Use status network for lease and RA state.")
+    for warning in warnings:
+        print(f"Warning: {warning}", file=sys.stderr)
+
+
+def _print_delegation(delegation: ResolvedDelegation) -> None:
+    print("DHCPv6 Prefix Delegation")
+    print(
+        f"  WAN {delegation.upstream} ({delegation.device}), "
+        f"DUID policy {delegation.duid.value}"
+    )
+    print(
+        "  WAN address request: "
+        + ("prefix only" if delegation.prefix_only else "IA_NA and IA_PD")
+    )
+    for association in delegation.associations:
+        hint = (
+            f"/{association.requested_prefix_length}"
+            if association.requested_prefix_length is not None
+            else "none"
+        )
+        print(f"  IA_PD {association.iaid}, prefix hint {hint}")
+        for subnet in association.subnets:
+            advertise = "on" if subnet.router_advertisements else "off"
+            print(
+                f"    {subnet.interface} ({subnet.device}), SLA ID {subnet.sla_id}, "
+                f"/{subnet.prefix_length}, suffix {subnet.suffix}, RA {advertise}"
+            )
+    print("  Delegated prefixes and lifetimes are learned from the ISP.")
+
+
 def _print_candidate(
-    candidate: NetworkdConfiguration,
+    candidate: NetworkCandidate,
     transition: NetworkTransitionPlan | None = None,
 ) -> None:
     """Render a deterministic, reviewable plan to standard output."""
@@ -261,6 +334,13 @@ def _print_candidate(
             print(f"Affected kernel interfaces: {', '.join(affected)}")
             print("Connectivity impact: affected interfaces may interrupt traffic.")
         print()
+    if candidate.delegation is not None:
+        _print_delegation(candidate.delegation)
+        print("  Native artifacts " + ", ".join(sorted(candidate.services)))
+        print()
+        for filename, content in sorted(candidate.service_review.items()):
+            print(f"--- {filename}")
+            print(content)
     for index, (filename, content) in enumerate(sorted(candidate.files.items())):
         if index:
             print()
@@ -336,6 +416,29 @@ def _print_status(status: NetworkStatus) -> None:
             print(f"Failure: {outcome.message}")
     for item in status.drift:
         print(f"Drift: {item.kind.value} {item.filename}")
+    print("DHCPv6 Prefix Delegation")
+    if status.delegation is None:
+        print("  Unconfigured in the applied revision")
+        return
+    pd = status.delegation
+    print(f"  WAN {pd.upstream} ({pd.device}), DUID policy {pd.duid}: {pd.state}")
+    for component in pd.components:
+        print(f"  {component}")
+    print(f"  Router advertisements: {pd.ra}")
+    for association in pd.associations:
+        print(f"  IA_PD {association.iaid}: {association.state}")
+        for prefix in association.prefixes:
+            print(f"    {prefix}")
+        for allocation in association.allocations:
+            print(f"    {allocation}")
+        for issue in association.issues:
+            print(f"    {issue}")
+    for note in pd.notes:
+        print(f"  Note: {note}")
+    if pd.verified:
+        print("  Verified by this report: " + "; ".join(pd.verified))
+    if pd.assumed:
+        print("  Not verified (presumed): " + "; ".join(pd.assumed))
 
 
 if __name__ == "__main__":  # pragma: no cover

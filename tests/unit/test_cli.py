@@ -5,6 +5,7 @@ import pytest
 from kavernis import cli
 from kavernis.backends.networkd import NetworkdConfiguration
 from kavernis.core.network import NetworkStateService, NetworkStatus, NetworkStatusKind
+from kavernis.core.network_candidate import NetworkCandidate
 from kavernis.core.network_transition import (
     NetworkTransitionPlan,
     TransitionOperation,
@@ -40,8 +41,10 @@ def test_plan_network_is_side_effect_free(
 
 def test_plan_prints_structural_lifecycle_operations(capsys) -> None:
     cli._print_candidate(
-        NetworkdConfiguration(
-            {"10-kavernis-vlan.network": "[Match]\nName=vlan100\n\n[Network]\n"}
+        NetworkCandidate(
+            NetworkdConfiguration(
+                {"10-kavernis-vlan.network": "[Match]\nName=vlan100\n\n[Network]\n"}
+            )
         ),
         NetworkTransitionPlan(
             (),
@@ -79,14 +82,14 @@ def test_apply_network_uses_one_network_transaction(
 ) -> None:
     write_network_config(tmp_path)
     configure_paths(monkeypatch, tmp_path)
-    candidate = NetworkdConfiguration(
-        files={"10-kavernis-lan-nic.network": "content\n"}
+    candidate = NetworkCandidate(
+        NetworkdConfiguration(files={"10-kavernis-lan-nic.network": "content\n"})
     )
     applied: list[bool] = []
 
     def apply(
         _: NetworkStateService, *, confirmed: bool, report_risk
-    ) -> NetworkdConfiguration:
+    ) -> NetworkCandidate:
         applied.append(confirmed)
         return candidate
 

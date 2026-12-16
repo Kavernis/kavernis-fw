@@ -1,5 +1,6 @@
 """Small explicit SQLite store for Kavernis applied-state metadata."""
 
+import hashlib
 import sqlite3
 import sys
 from collections.abc import Mapping
@@ -15,7 +16,7 @@ from kavernis.state.models import (
     CommitPhase,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class StateStoreError(RuntimeError):
@@ -45,7 +46,7 @@ class SQLiteStateStore:
         required = {
             "schema_version": "version",
             "domain_state": "domain, revision, applied_at",
-            "artifact_hash": "domain, filename, sha256",
+            "artifact_hash": "domain, filename, sha256, content",
             "apply_failure": "id, domain, revision, failed_at, message",
             "apply_operation": (
                 "id, domain, operation, outcome, revision, recorded_at, message"
@@ -130,20 +131,28 @@ class SQLiteStateStore:
                     return None
                 self._after_domain_state_row_read()
                 artifacts = connection.execute(
-                    "SELECT filename, sha256 FROM artifact_hash "
+                    "SELECT filename, sha256, content FROM artifact_hash "
                     "WHERE domain = ? ORDER BY filename",
                     (domain,),
                 ).fetchall()
                 connection.rollback()
         except sqlite3.Error as error:
             raise StateStoreError(f"cannot read Kavernis state: {error}") from error
+        # Writes record every artifact in one transaction, so a NULL means the
+        # whole set predates schema 3 and is waiting to be adopted.
+        contents: dict[str, bytes] | None = (
+            {str(filename): bytes(content) for filename, _, content in artifacts}
+            if all(content is not None for _, _, content in artifacts)
+            else None
+        )
         return AppliedDomainState(
             domain=domain,
             revision=str(row[0]),
             applied_at=datetime.fromisoformat(str(row[1])),
             artifact_hashes={
-                str(filename): str(sha256) for filename, sha256 in artifacts
+                str(filename): str(sha256) for filename, sha256, _ in artifacts
             },
+            artifact_contents=contents,
         )
 
     def get_last_apply_outcome(self, domain: str) -> ApplyOutcome | None:
@@ -178,7 +187,10 @@ class SQLiteStateStore:
         operation: ApplyOperationKind = ApplyOperationKind.APPLY,
         *,
         commit: ApplyCommit | None = None,
+        artifact_contents: Mapping[str, bytes] | None = None,
     ) -> None:
+        if artifact_contents is not None:
+            self._check_contents(artifact_hashes, artifact_contents)
         receipt = commit if commit is not None else ApplyCommit()
         if receipt.phase is not CommitPhase.BEFORE_TRANSACTION:
             raise ValueError("successful-apply receipt must not be reused")
@@ -189,7 +201,12 @@ class SQLiteStateStore:
             connection.execute("BEGIN IMMEDIATE")
             receipt.phase = CommitPhase.TRANSACTION_STARTED
             self._write_success(
-                connection, domain, revision, artifact_hashes, operation
+                connection,
+                domain,
+                revision,
+                artifact_hashes,
+                operation,
+                artifact_contents,
             )
             self._before_success_commit()
             receipt.phase = CommitPhase.COMMIT_ATTEMPTED
@@ -230,6 +247,7 @@ class SQLiteStateStore:
         revision: str,
         artifact_hashes: Mapping[str, str],
         operation: ApplyOperationKind,
+        artifact_contents: Mapping[str, bytes] | None = None,
     ) -> None:
         applied_at = datetime.now(UTC).isoformat()
         connection.execute(
@@ -240,9 +258,17 @@ class SQLiteStateStore:
         )
         connection.execute("DELETE FROM artifact_hash WHERE domain = ?", (domain,))
         connection.executemany(
-            "INSERT INTO artifact_hash(domain, filename, sha256) VALUES (?, ?, ?)",
+            "INSERT INTO artifact_hash(domain, filename, sha256, content) "
+            "VALUES (?, ?, ?, ?)",
             [
-                (domain, filename, sha256)
+                (
+                    domain,
+                    filename,
+                    sha256,
+                    artifact_contents[filename]
+                    if artifact_contents is not None
+                    else None,
+                )
                 for filename, sha256 in sorted(artifact_hashes.items())
             ],
         )
@@ -255,6 +281,55 @@ class SQLiteStateStore:
             None,
             applied_at,
         )
+
+    def adopt_artifact_contents(
+        self, domain: str, contents: Mapping[str, bytes]
+    ) -> None:
+        """Attach bytes to rows recorded before schema 3.
+
+        The caller proves the bytes are the applied artifacts: each must hash to
+        the recorded digest and no recorded artifact may be left without bytes.
+        The applied revision and hashes never change here.
+        """
+        self._initialize()
+        try:
+            with self._connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                recorded = {
+                    str(filename): str(sha256)
+                    for filename, sha256 in connection.execute(
+                        "SELECT filename, sha256 FROM artifact_hash WHERE domain = ?",
+                        (domain,),
+                    )
+                }
+                self._check_contents(recorded, contents)
+                connection.executemany(
+                    "UPDATE artifact_hash SET content = ? "
+                    "WHERE domain = ? AND filename = ?",
+                    [
+                        (contents[filename], domain, filename)
+                        for filename in sorted(recorded)
+                    ],
+                )
+                connection.commit()
+        except sqlite3.Error as error:
+            raise StateStoreError(
+                f"cannot adopt applied artifact contents: {error}"
+            ) from error
+
+    @staticmethod
+    def _check_contents(
+        hashes: Mapping[str, str], contents: Mapping[str, bytes]
+    ) -> None:
+        if set(hashes) != set(contents):
+            raise StateStoreError(
+                "applied artifact contents do not match the recorded artifact set"
+            )
+        for filename, sha256 in hashes.items():
+            if hashlib.sha256(contents[filename]).hexdigest() != sha256:
+                raise StateStoreError(
+                    f"applied artifact contents differ from recorded hash: {filename}"
+                )
 
     def record_failed_apply(
         self,
@@ -331,8 +406,10 @@ class SQLiteStateStore:
                             (SCHEMA_VERSION,),
                         )
                         self._create_schema(connection)
-                    elif int(row[0]) == 1:
-                        self._migrate_v1_to_v2(connection)
+                    elif int(row[0]) in (1, 2):
+                        if int(row[0]) == 1:
+                            self._migrate_v1_to_v2(connection)
+                        self._migrate_v2_to_v3(connection)
                     elif int(row[0]) != SCHEMA_VERSION:
                         raise StateSchemaError(
                             "unsupported Kavernis state schema version "
@@ -354,6 +431,7 @@ class SQLiteStateStore:
         connection.execute(
             "CREATE TABLE artifact_hash ("
             "domain TEXT NOT NULL, filename TEXT NOT NULL, sha256 TEXT NOT NULL, "
+            "content BLOB, "
             "PRIMARY KEY(domain, filename), "
             "FOREIGN KEY(domain) REFERENCES domain_state(domain))"
         )
@@ -384,4 +462,15 @@ class SQLiteStateStore:
             "SELECT domain, 'apply', 'failure', revision, failed_at, message "
             "FROM apply_failure ORDER BY id"
         )
+        connection.execute("UPDATE schema_version SET version = 2")
+
+    @staticmethod
+    def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+        """Add the exact applied bytes; earlier rows keep NULL until adopted.
+
+        Hashes and revisions are untouched. The migration cannot invent bytes it
+        never recorded, so core adopts them from the host only when each file
+        still matches its recorded digest.
+        """
+        connection.execute("ALTER TABLE artifact_hash ADD COLUMN content BLOB")
         connection.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))

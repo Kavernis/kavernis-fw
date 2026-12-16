@@ -1,7 +1,8 @@
 """Conservative connectivity-risk classification for planned network changes."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 
 from kavernis.core.network_transition import (
     MtuChange,
@@ -16,6 +17,14 @@ class NetworkArtifactChange:
     filename: str
     before: str | None
     after: str | None
+    # Owned by a service backend rather than by networkd.
+    service: bool = False
+
+
+class NetworkNotice(StrEnum):
+    """Advice about the target configuration. It never blocks an apply."""
+
+    DELEGATED_PREFIX_EXPOSURE = "delegated-prefix-exposure"
 
 
 @dataclass(frozen=True)
@@ -24,6 +33,7 @@ class NetworkApplyRisk:
     operations: tuple[TransitionOperation, ...]
     drift: tuple[ArtifactDrift, ...]
     mtu_changes: tuple[MtuChange, ...] = ()
+    notices: tuple[NetworkNotice, ...] = ()
 
     @property
     def requires_confirmation(self) -> bool:
@@ -43,6 +53,8 @@ def assess_apply_risk(
     candidate: Mapping[str, str],
     transition: NetworkTransitionPlan,
     drift: tuple[ArtifactDrift, ...],
+    notices: tuple[NetworkNotice, ...] = (),
+    is_service: Callable[[str], bool] = lambda _: False,
 ) -> NetworkApplyRisk:
     """Flag any native content change, structural operation, or drift repair.
 
@@ -50,10 +62,15 @@ def assess_apply_risk(
     New or unrecognized native settings are covered without a directive allowlist.
     """
     changes = tuple(
-        NetworkArtifactChange(filename, applied.get(filename), candidate.get(filename))
+        NetworkArtifactChange(
+            filename,
+            applied.get(filename),
+            candidate.get(filename),
+            is_service(filename),
+        )
         for filename in sorted(applied.keys() | candidate.keys())
         if applied.get(filename) != candidate.get(filename)
     )
     return NetworkApplyRisk(
-        changes, transition.operations, drift, transition.mtu_changes
+        changes, transition.operations, drift, transition.mtu_changes, notices
     )

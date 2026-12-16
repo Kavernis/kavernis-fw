@@ -23,6 +23,10 @@ class AppliedDomainState:
     revision: str
     applied_at: datetime
     artifact_hashes: Mapping[str, str]
+    # The exact bytes installed by the recorded operation. None only for rows
+    # written before schema 3, which core adopts from the host (see
+    # ``adopt_artifact_contents``); it never regenerates them.
+    artifact_contents: Mapping[str, bytes] | None = None
 
 
 class ApplyOperationKind(StrEnum):

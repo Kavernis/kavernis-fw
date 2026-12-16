@@ -340,6 +340,10 @@ Generated artifact hashes MAY be stored in SQLite.
 
 Do not store generated file contents in SQLite unless a concrete requirement requires them.
 
+The network domain has one: the baseline for `plan`, `apply` and recovery is the
+exact artifact bytes recorded at apply time, never a re-rendering of the old
+revision by the current generators (see `docs/network-architecture.md`).
+
 ---
 
 ### 6.2 Runtime Drift

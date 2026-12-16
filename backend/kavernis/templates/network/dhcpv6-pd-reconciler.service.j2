@@ -1,0 +1,38 @@
+# Managed by Kavernis DHCPv6-PD.
+[Unit]
+Description=Kavernis delegated prefix reconciler
+After=kavernis-dhcpv6-pd.service systemd-networkd.service
+# A WAN that appears late (or a daemon that keeps failing) is retried forever.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/usr/bin/python3 -I /etc/systemd/kavernis-pd/event watch
+# The reconciler outlives a dhcpcd crash on purpose: delegated addresses and
+# router advertisements keep counting down the server's lifetimes meanwhile.
+Restart=always
+RestartSec=2
+RuntimeDirectory=kavernis-pd
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+ReadWritePaths=/run/kavernis-pd
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
