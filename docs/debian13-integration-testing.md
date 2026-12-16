@@ -33,6 +33,17 @@ Assertions inspect `ip` JSON, `ip -d`,
 `networkctl`, and the Kavernis runtime inspector, rather than treating
 generated files as proof of activation.
 
+The host wrapper adds a dedicated emulated PCIe e1000e adapter on a separate
+QEMU user-mode network. Ethernet tests identify it by its permanent MAC and
+driver, verify that it carries no default route and leave the virtio
+management NIC alone. They check administrative state, carrier, kernel
+operstate, counters, runtime MAC and permanent MAC, udev selection, release,
+and recovery after an injected post-activation failure. Only the dedicated
+downed test NIC receives a scoped udev add event. Forced modes and Wake-on-LAN
+flags are checked where the driver and virtual PHY expose the relevant
+capabilities. Real cable and peer behavior, multi-gigabit forced modes and
+wake from a powered-down physical host require hardware testing.
+
 ## Validation status
 
 Results are observations of specific campaigns, not guarantees.
@@ -136,7 +147,8 @@ scripts/run-network-vm-tests.sh \
   --base-image /path/to/debian13-base.qcow2 \
   --ssh-key ./kavernis-vm-test-key \
   --revision HEAD \
-  --output ./test-results
+  --output ./test-results \
+  --reboot-scenarios
 ```
 
 `--revision` is resolved locally with `git rev-parse --verify` before a VM is
@@ -144,6 +156,13 @@ started, then exactly that commit is sent using `git archive`; it does not fetch
 or silently test a remote branch. A local branch name or full commit SHA is also
 accepted. The source archive contains a revision record so guest `metadata.json`
 reports both commit and branch.
+
+`--reboot-scenarios` runs the Ethernet and DHCPv6-PD prepare/verify scenarios
+after a successful standard campaign. The host runner checks the guest
+identity before rebooting and requires the kernel boot ID to change.
+Per-phase logs, JUnit XML and boot IDs are stored in the run directory.
+The Ethernet case verifies the selected persistent policy, effective and
+permanent MAC, and administrative disable after a real reboot.
 
 The runner uses bounded boot, SSH, test, shutdown, artifact-copy, and cleanup
 timeouts. It discovers the guest address through libvirt's DHCP lease data, not

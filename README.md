@@ -16,7 +16,7 @@ The network model separates four responsibilities:
 
 | Model | Responsibility |
 | --- | --- |
-| `NetworkDevice` | Stable device ID, kernel name, optional MTU, physical/VLAN/bridge topology |
+| `NetworkDevice` | Stable device ID, kernel name, MTU, physical Ethernet policy and L2 topology |
 | `NetworkInterface` | Logical L3 ID and display name, referencing one device ID |
 | `InterfaceAddressing` | Independent IPv4 and IPv6 client/address settings |
 | `RoutingModel` | Static gateways referencing L3 IDs; routes referencing gateways |
@@ -147,6 +147,33 @@ targets are checked against Linux after reload. Removing `mtu` releases that
 target. The current value may persist until reinitialization or reboot, after
 which kernel, driver, VLAN parent or bridge membership can determine a
 different MTU. Plan and apply warn about this transition.
+
+Physical Ethernet devices accept these optional v2 fields:
+
+| Field | Explicit value | When omitted |
+| --- | --- | --- |
+| `mac_address` | Colon-delimited unicast MAC, canonicalized to lowercase. Zero, multicast and broadcast addresses are rejected. | Operating MAC is unmanaged. |
+| `enabled` | `false` keeps the kernel interface administratively down. `true` brings it up on networkd reconfiguration. | Normal networkd activation. |
+| `ethernet.autonegotiation` | Boolean. Forced speed or duplex requires an explicit `false`. | Driver controls negotiation. |
+| `ethernet.speed` | Positive integer in Mbit/s. | No explicit speed target. |
+| `ethernet.duplex` | `half` or `full`. | No explicit duplex target. |
+| `ethernet.wake_on_lan` | `true` selects magic-packet wake. `false` disables wake triggers. | Wake policy is unmanaged. |
+
+Use the [physical Ethernet example](configs/examples/physical-ethernet/network)
+as a starting point. Select a forced mode supported by the NIC, driver and
+peer. Many multi-gigabit copper modes depend on autonegotiation. Additions,
+changes and removals require `--confirm`. Disabling an uplink can immediately
+disconnect associated VLANs, bridges, logical interfaces and DHCPv6-PD.
+
+MAC and Ethernet settings are installed as udev `.link` policy. Schedule a
+reboot or controlled device reinitialization to activate them, then check
+`kavernis status network`. Removing a property releases it, and its previous
+runtime value may persist. Status reports desired and applied settings,
+selection and convergence, administrative state, carrier, kernel and networkd
+states, current and permanent MAC, speed, duplex, MTU, driver and cumulative
+counters. VLAN and bridge observations include their applicable link details
+and counters. Install Debian's `ethtool` package for the fullest Ethernet
+observations. See [network application safety](docs/network-application-safety.md#physical-ethernet-activation).
 
 DHCPv4 policy is optional and renders explicit values:
 

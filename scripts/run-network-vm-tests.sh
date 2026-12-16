@@ -214,7 +214,7 @@ write_manifest
 virt-install --connect "$libvirt_uri" --name "$domain" --memory 2048 --vcpus 2 --import \
     --disk "path=$overlay,format=qcow2,bus=virtio" --disk "path=$seed,device=cdrom" \
     --network "network=$libvirt_network,model=virtio" \
-    --network "type=user,model=e1000,mac=52:54:00:4b:56:01" \
+    --network "type=user,model=e1000e,mac=52:54:00:4b:56:01" \
     --os-variant debian13 --graphics none \
     --noautoconsole >>"$host_log" 2>&1 || die "VM provisioning/startup failed"
 domain_created=true

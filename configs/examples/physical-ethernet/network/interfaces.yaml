@@ -1,0 +1,14 @@
+version: 2
+interfaces:
+  - id: wan
+    name: WAN
+    device: wan-nic
+    ipv4:
+      mode: dhcp
+  - id: users
+    name: Users
+    device: users-vlan
+    ipv4:
+      mode: static
+      addresses:
+        - 192.0.2.1/24

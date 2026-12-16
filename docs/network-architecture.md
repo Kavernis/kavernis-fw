@@ -98,12 +98,41 @@ values. This is an in-process validator for the supported subset, not a full
 systemd parser or a live connectivity test.
 
 Ownership is the exact filename pattern
-`10-kavernis-[a-z][a-z0-9-]*\.(network|netdev)`. The same rule drives apply,
+`10-kavernis-[a-z][a-z0-9-]*\.(network|netdev)` for networkd files and
+`10-kavernis-<device-id>-<24 hex digits>.link` for Ethernet policy. The same rules drive apply,
 recovery and drift inspection. Non-regular owned paths are rejected. Unrelated
 files are neither removed nor treated as desired state. Obsolete owned files
 are removed on apply. Recovery restores the previous artifact bytes with atomic
 per-file replacement and removes newly introduced files. Native files have
 explicit mode `0644`; writes and directory changes are flushed before reload.
+
+Physical Ethernet settings render to `.link` only when explicitly managed.
+The host-specific rendering input consists of the exact udev path and
+permanent hardware MAC of the Ethernet device currently using the desired
+kernel name. Both match conditions are required and type is constrained to
+Ethernet. A mutable MAC is never used for identity. There is no `Name=`
+directive and the stock default naming policies are retained. The kernel name
+still identifies the device in YAML and in `.network`. Replacing a device with
+different hardware at the same name is detected against the last recorded
+binding before changing an existing Ethernet policy.
+
+udev selects the first matching `.link` in lexical order. The Kavernis prefix
+precedes the stock `99-default.link`. Any other potentially matching file or
+drop-in causes a preflight conflict, even if it would otherwise be shadowed.
+Rules known to target unrelated paths, permanent addresses or kernel netdev
+kinds can coexist. This is intentionally conservative about rules whose
+disjointness cannot be proven. The filename includes a digest of the complete
+file, so udev's selected filename identifies the policy generation even if
+an earlier generation is still active. [systemd.link 257](https://www.freedesktop.org/software/systemd/man/257/systemd.link.html)
+
+`enabled` uses the ordinary `.network` artifact. `false` renders
+`ActivationPolicy=always-down` and `true` renders `up`. Omission uses
+networkd's default `up` at reconfiguration. A deliberate disable preserves
+dependent YAML and rendered L3 policy. Static readiness checks skip addresses
+and routes that depend entirely on the disabled path. Selected networkd
+configuration, topology and the physical administrative state are still
+checked. DHCPv6-PD service and lease observations retain their existing
+status and lifecycle.
 
 ## Dynamic prefix delegation
 
@@ -243,6 +272,14 @@ observed owned artifact hashes with applied hashes. Pending changes take
 precedence over artifact drift. When both match but the current generators
 would produce other artifacts, the category is `reconciliation pending`.
 Failure details are recorded separately in SQLite.
+
+Status also samples rtnetlink through iproute2, systemd-networkd JSON and
+read-only Ethernet queries via `ethtool`, with sysfs fallback for speed and
+duplex. It shows desired values, the applied policy and observed link values
+independently. A driver can reject a setting even after udev selected the
+file, so selection and property verification are separate checks. Runtime
+samples and counters are never stored in history or the applied receipt.
+Counters are cumulative from the kernel's last initialization or reset.
 
 ## Operational limits
 

@@ -188,6 +188,50 @@ interrupts remote access remains applied until an administrator changes it or
 requests a manual rollback. Manual rollback validates and reapplies a previous
 desired revision under the same ownership and acknowledgement rules.
 
+## Physical Ethernet activation
+
+Changing or removing an explicit MAC, enabled state, autonegotiation,
+forced speed, duplex or Wake-on-LAN setting requires `--confirm`. The plan
+identifies dependent devices, logical interfaces and DHCPv6-PD where present.
+`ActivationPolicy=always-down` changes the kernel administrative state during
+networkd reconfiguration and keeps it down afterwards. `true` or omission
+restores normal activation. Kavernis verifies the resulting administrative
+flag independently of carrier. Disabling the management link can drop the
+session immediately.
+
+udev processes Ethernet settings from `.link`. A successful
+`networkctl reload` activates `.network` policy and can leave the prior
+`.link` generation active. Kavernis installs the exact new `.link` bytes
+transactionally and reports deferred activation. It never resets an in-use
+NIC or sends udev events to force convergence. Reboot or reinitialize the
+specific NIC during maintenance and verify `status network`. If early boot
+uses network configuration embedded in an initramfs, include the updated
+policy there according to the host's initramfs setup.
+
+When available, reported link modes and Wake-on-LAN capabilities are checked
+before installation. Advertised mode support does not establish that forcing
+that mode works. After activation, a selected policy with an observable
+mismatch is reported as failed to converge. Speed and duplex verification
+needs carrier. Driver, tooling and permission limits may leave properties
+unobservable. Diagnose selection, udev logs, the driver and the peer rather
+than assuming a fallback mode. Magic-packet configuration can be observed
+on supported drivers. Actual wake from suspend or power-off requires testing
+on the specific NIC, firmware and platform. [systemd.link 257](https://www.freedesktop.org/software/systemd/man/257/systemd.link.html)
+
+Removing a property releases its explicit management. Effective MAC or
+driver settings may remain live until reinitialization or longer according to
+the driver and remaining system policy. Kavernis does not set a replacement
+value. Status can still report a released policy as selected by udev until
+the next initialization event.
+
+The applied receipt records durable installation and verified networkd
+activation. It can coexist with pending or unobservable Ethernet runtime
+activation. A detected activation failure during the transaction leaves the
+prior receipt in place. Recovery restores exact pre-transaction files;
+rollback restores the requested YAML and runs the normal pipeline. Neither
+operation can undo a concurrent udev event or guarantee immediate
+restoration of carrier, leases or remote connectivity.
+
 ## Supported and rejected transitions
 
 Implemented structural lifecycle operations cover initial VLAN/bridge creation,

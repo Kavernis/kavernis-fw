@@ -56,7 +56,7 @@ def setup(root, directory):
         for item in state.inspector.inspect(10).links
         if item.ethernet.permanent_mac == PERMANENT
     ]
-    assert nic.ethernet_device and nic.driver == "e1000" and nic.path
+    assert nic.ethernet_device and nic.driver == "e1000e" and nic.path
     assert all(
         route.get("dev") != nic.name
         for route in json.loads(command("ip", "-j", "route", "show", "default").stdout)
@@ -185,7 +185,7 @@ def test_forced_ethernet_and_wake_modes_when_emulated(dedicated_nic):
         capabilities.supported_modes is None
         or (100, "full") not in capabilities.supported_modes
     ):
-        pytest.skip("e1000 does not advertise an observable 100 Mb/s full-duplex mode")
+        pytest.skip("e1000e does not report a supported 100 Mb/s full-duplex mode")
     write(
         state,
         nic.name,
