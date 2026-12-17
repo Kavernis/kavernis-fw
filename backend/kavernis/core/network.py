@@ -11,7 +11,12 @@ from enum import StrEnum
 from math import isfinite
 from pathlib import Path
 
-from kavernis.backends.dhcpv6_pd import PrefixDelegationBackend, PrefixDelegationPaths
+from kavernis.backends.dhcpv6_pd import (
+    POLICY,
+    RA_UNIT,
+    PrefixDelegationBackend,
+    PrefixDelegationPaths,
+)
 from kavernis.backends.network_links import (
     EthernetBinding,
     EthernetIdentity,
@@ -74,8 +79,10 @@ from kavernis.core.network_transition import (
 )
 from kavernis.core.topology import resolve_topology
 from kavernis.models.device import PhysicalSettings
+from kavernis.models.interface import IPv6Settings
 from kavernis.models.network import NetworkModel
 from kavernis.models.prefix_delegation import DelegationStatus
+from kavernis.models.router_advertisement import RouterAdvertisementStatus
 from kavernis.state.history import DesiredStateHistory
 from kavernis.state.lock import network_lock
 from kavernis.state.models import (
@@ -125,6 +132,8 @@ class NetworkStatus:
     delegation: DelegationStatus | None = None
     devices: tuple[DeviceStatus, ...] = ()
     observation_error: str | None = None
+    advertisements: tuple[RouterAdvertisementStatus, ...] = ()
+    ra_pending: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -729,8 +738,10 @@ class NetworkStateService:
         identities = recorded_identities(applied_contents or {})
         devices: tuple[DeviceStatus, ...] = ()
         observation_error = None
+        ra_pending: tuple[str, ...] = ()
         try:
             model = _resolve(desired_from_files(files, "current network configuration"))
+            ra_pending = _pending_ra(model, applied_model)
             devices = describe_devices(
                 model,
                 applied_model,
@@ -752,10 +763,15 @@ class NetworkStateService:
                 last_outcome,
                 devices=devices,
                 observation_error=observation_error,
+                ra_pending=ra_pending,
             )
         delegation = None
+        advertisements: tuple[RouterAdvertisementStatus, ...] = ()
         if any(self.services.owns(name) for name in applied.artifact_hashes):
-            delegation = self.services.observe(self._applied_artifacts(applied))
+            exact = self._applied_artifacts(applied)
+            delegation = self.services.observe(exact)
+            if RA_UNIT in exact:
+                advertisements = self.services.observe_ra(exact)
         if desired_revision != applied.revision:
             matches = desired_revision is None and self.history.contents_match(
                 applied.revision, files
@@ -770,6 +786,8 @@ class NetworkStateService:
                     delegation,
                     devices,
                     observation_error,
+                    advertisements,
+                    ra_pending,
                 )
             desired_revision = applied.revision
         drift = self._drift(applied.artifact_hashes)
@@ -814,6 +832,8 @@ class NetworkStateService:
             delegation,
             devices,
             observation_error,
+            advertisements,
+            ra_pending,
         )
 
     def _regenerated(
@@ -1025,8 +1045,7 @@ def _intact_bindings(
     return {
         identifier: identity
         for identifier, identity in bound.items()
-        if EthernetIdentity.observe(observed.get(names.get(identifier, "")))
-        == identity
+        if EthernetIdentity.observe(observed.get(names.get(identifier, ""))) == identity
     }
 
 
@@ -1098,12 +1117,35 @@ def plan_network(
     return build_candidate(_resolve(desired), ethernet_identities)
 
 
-def _notices(candidate: NetworkCandidate) -> tuple[NetworkNotice, ...]:
-    return (
-        (NetworkNotice.DELEGATED_PREFIX_EXPOSURE,)
-        if candidate.delegation is not None
-        else ()
+def _pending_ra(model: NetworkModel, applied: NetworkModel | None) -> tuple[str, ...]:
+    def enabled(intent: NetworkModel | None) -> dict[str, tuple[str, IPv6Settings]]:
+        if intent is None:
+            return {}
+        names = {device.id: device.name for device in intent.devices}
+        return {
+            interface.id: (
+                names[interface.device],
+                interface.addressing.ipv6,
+            )
+            for interface in intent.interfaces
+            if interface.addressing.ipv6.ra.enabled
+        }
+
+    desired, existing = enabled(model), enabled(applied)
+    return tuple(
+        f"{interface} ({'enabled' if interface in desired else 'disabled'})"
+        for interface in sorted(desired.keys() | existing.keys())
+        if desired.get(interface) != existing.get(interface)
     )
+
+
+def _notices(candidate: NetworkCandidate) -> tuple[NetworkNotice, ...]:
+    notices = []
+    if candidate.delegation is not None:
+        notices.append(NetworkNotice.DELEGATED_PREFIX_EXPOSURE)
+    if POLICY in candidate.service_review:
+        notices.append(NetworkNotice.ROUTER_ADVERTISEMENT_EXPOSURE)
+    return tuple(notices)
 
 
 def _validate_desired_resource(resource: str, contents: bytes) -> None:

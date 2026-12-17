@@ -21,9 +21,28 @@ ROUTER_SOLICITATION = 133
 ROUTER_ADVERTISEMENT = 134
 
 
+def _domains(payload: bytes) -> list[str]:
+    names, labels = [], []
+    offset = 0
+    while offset < len(payload):
+        length = payload[offset]
+        offset += 1
+        if not length:
+            if not labels:
+                break  # padding
+            names.append(".".join(labels))
+            labels.clear()
+        else:
+            assert length <= 63 and offset + length <= len(payload)
+            labels.append(payload[offset : offset + length].decode("ascii"))
+            offset += length
+    assert not labels
+    return names
+
+
 def parse(packet: bytes) -> dict:
     lifetime = struct.unpack_from("!H", packet, 6)[0]
-    prefixes = []
+    prefixes, rdnss, dnssl = [], [], []
     offset = 16
     while offset + 2 <= len(packet):
         kind, units = packet[offset], packet[offset + 1]
@@ -43,8 +62,25 @@ def parse(packet: bytes) -> dict:
                     "preferred": preferred,
                 }
             )
+        elif kind == 25 and units >= 3 and units % 2:
+            dns_lifetime = struct.unpack_from("!I", packet, offset + 4)[0]
+            for start in range(offset + 8, offset + 8 * units, 16):
+                address = socket.inet_ntop(socket.AF_INET6, packet[start : start + 16])
+                rdnss.append({"server": address, "lifetime": dns_lifetime})
+        elif kind == 31 and units >= 2:
+            dns_lifetime = struct.unpack_from("!I", packet, offset + 4)[0]
+            domains = _domains(packet[offset + 8 : offset + 8 * units])
+            dnssl.extend(
+                {"domain": domain, "lifetime": dns_lifetime} for domain in domains
+            )
         offset += 8 * units
-    return {"router_lifetime": lifetime, "prefixes": prefixes, "at": time.time()}
+    return {
+        "router_lifetime": lifetime,
+        "prefixes": prefixes,
+        "rdnss": rdnss,
+        "dnssl": dnssl,
+        "at": time.time(),
+    }
 
 
 def main(interface: str, seconds: float) -> None:

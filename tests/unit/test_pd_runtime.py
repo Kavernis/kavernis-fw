@@ -5,6 +5,7 @@ the developer's host is touched.
 """
 
 import errno
+import fcntl
 import json
 import os
 import signal
@@ -910,7 +911,9 @@ def test_the_daemon_reconciles_on_netlink_events_and_on_its_deadline(host, monke
             passes.append((time.monotonic(), kwargs)) or runtime.Outcome(True, 30)
         ),
     )
-    wake, monitor = socket.socketpair()
+    wake, low_fd = socket.socketpair()
+    monitor = socket.socket(fileno=fcntl.fcntl(low_fd, fcntl.F_DUPFD, 1024))
+    low_fd.close()
     monitor.setblocking(False)
     timer = threading.Timer(0.1, lambda: wake.send(b"link change"))
     timer.start()
@@ -975,9 +978,9 @@ def test_the_daemon_backs_off_after_failures_and_unconverged_passes(host, monkey
     waits = []
     monkeypatch.setattr(runtime, "reconcile_once", reconcile)
     monkeypatch.setattr(
-        runtime.select,
+        runtime.selectors.DefaultSelector,
         "select",
-        lambda ready, w, x, timeout: waits.append(timeout) or ([], [], []),
+        lambda self, timeout: waits.append(timeout) or [],
     )
     wake, monitor = socket.socketpair()
     runtime.watch(host.policy, monitor=monitor, passes=4)

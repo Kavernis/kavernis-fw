@@ -667,6 +667,7 @@ class NetworkTemplateContext:
     ipv6_accept_ra: str | None
     pd_upstream: bool
     pd_link: bool
+    ra_link: bool
     link_local_addressing: str | None
     vlans: tuple[str, ...]
     bridge: str | None
@@ -1149,7 +1150,7 @@ def _validate_network(filename: str, content: str) -> None:
         r"(?:LinkLocalAddressing=(?:no|ipv6)\n)?"
         r"(?:VLAN=[A-Za-z0-9_.-]{1,15}\n)*"
         r"(?:Bridge=[A-Za-z0-9_.-]{1,15}\n)?"
-        r"(?:DHCPPrefixDelegation=no\nIPv6SendRA=no\nIPv6Forwarding=yes\n)?"
+        r"(?:DHCPPrefixDelegation=no\n)?(?:IPv6SendRA=no\n)?(?:IPv6Forwarding=yes\n)?"
         r"(?:\n\[IPv6AcceptRA\]\nDHCPv6Client=no\n"
         r"UseAutonomousPrefix=no\nUseDNS=no\nUseDomains=no\n)?"
         r"(?:\n\[DHCPv4\]\nUseHostname=(?:yes|no)\n"
@@ -1270,6 +1271,7 @@ def _render_network(
         ipv6_accept_ra=ipv6_accept_ra,
         pd_upstream=pd_upstream,
         pd_link=pd_upstream or pd_downstream,
+        ra_link=addressing.ipv6.ra.enabled,
         link_local_addressing=link_local_addressing,
         vlans=tuple(vlans),
         bridge=bridge,

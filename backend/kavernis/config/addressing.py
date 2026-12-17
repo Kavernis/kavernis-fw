@@ -9,6 +9,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StrictBool,
     WithJsonSchema,
     field_validator,
     model_validator,
@@ -16,6 +17,7 @@ from pydantic import (
 from pydantic_core import PydanticCustomError
 
 from kavernis.config.prefix_delegation import DuidConfig, PrefixAssociationConfig
+from kavernis.config.router_advertisement import RouterAdvertisementConfig, resolve_ra
 
 
 class IPv4Mode(StrEnum):
@@ -157,7 +159,14 @@ class IPv6Config(BaseModel):
         frozen=True,
         json_schema_extra={
             "allOf": [
-                STATIC_ADDRESSES_SCHEMA,
+                {
+                    "if": {"properties": {"mode": {"const": "static"}}},
+                    "then": {"required": ["addresses"]},
+                },
+                {
+                    "if": {"properties": {"mode": {"enum": ["static", "delegated"]}}},
+                    "else": {"not": {"required": ["addresses"]}},
+                },
                 {
                     "if": {"properties": {"mode": {"const": "dhcp6"}}},
                     "else": {"not": {"required": ["delegations"]}},
@@ -174,7 +183,7 @@ class IPv6Config(BaseModel):
                     },
                 },
                 {
-                    "if": {"properties": {"mode": {"const": "delegated"}}},
+                    "if": {"properties": {"mode": {"enum": ["static", "delegated"]}}},
                     "else": {"not": {"required": ["router_advertisements"]}},
                 },
             ]
@@ -193,7 +202,7 @@ class IPv6Config(BaseModel):
     )
     duid: DuidConfig = Field(default_factory=DuidConfig)
     prefix_only: bool = Field(default=True, strict=True)
-    router_advertisements: bool = Field(default=False, strict=True)
+    router_advertisements: StrictBool | RouterAdvertisementConfig = False
 
     @field_validator("addresses")
     @classmethod
@@ -205,16 +214,25 @@ class IPv6Config(BaseModel):
 
     @model_validator(mode="after")
     def validate_address_for_mode(self) -> "IPv6Config":
-        _validate_static_mode(
-            "ipv6", self.mode is IPv6Mode.STATIC, self.model_fields_set
-        )
+        lan_modes = (IPv6Mode.STATIC, IPv6Mode.DELEGATED)
+        if self.mode is not IPv6Mode.DELEGATED:
+            _validate_static_mode(
+                "ipv6", self.mode is IPv6Mode.STATIC, self.model_fields_set
+            )
         if self.delegations and self.mode is not IPv6Mode.DHCP6:
             raise ValueError("ipv6.delegations requires mode dhcp6")
         if not self.delegations and {"duid", "prefix_only"} & self.model_fields_set:
             raise ValueError("ipv6.duid and ipv6.prefix_only require delegations")
         if (
             "router_advertisements" in self.model_fields_set
-            and self.mode is not IPv6Mode.DELEGATED
+            and self.mode not in lan_modes
         ):
-            raise ValueError("ipv6.router_advertisements requires mode delegated")
+            raise ValueError(
+                "ipv6.router_advertisements requires mode static or delegated"
+            )
+        ra = resolve_ra(self.router_advertisements)
+        if ra.enabled:
+            ra.static_prefixes(
+                self.addresses, delegated=self.mode is IPv6Mode.DELEGATED
+            )
         return self

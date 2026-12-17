@@ -32,7 +32,7 @@ import hashlib
 import json
 import os
 import re
-import select
+import selectors
 import signal
 import socket
 import struct
@@ -42,7 +42,7 @@ import tempfile
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from ipaddress import IPv6Address, IPv6Interface, IPv6Network
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ RUNTIME = Path("/run/kavernis-pd")
 STATE_ROOT = Path("/var/lib/kavernis-pd")
 SYS_NET = Path("/sys/class/net")
 MACHINE_ID = Path("/etc/machine-id")
+FORWARDING = Path("/proc/sys/net/ipv6/conf/all/forwarding")
 RA_UNIT = "kavernis-dhcpv6-pd-ra.service"
 PROTOCOL = "196"
 PROTOCOL_NAMES = {PROTOCOL, hex(int(PROTOCOL))}
@@ -103,22 +104,120 @@ class Association:
 
 
 @dataclass(frozen=True)
-class Policy:
-    upstream: str
+class StaticPrefix:
+    network: str
+    on_link: bool
+    autonomous: bool
+    preferred: int
+    valid: int
+
+
+@dataclass(frozen=True)
+class Advertisement:
+    interface: str
     device: str
-    duid: str
+    prefixes: tuple[StaticPrefix, ...]
+    router_lifetime: int | str | None
+    servers: tuple[str, ...]
+    search_domains: tuple[str, ...]
+    addresses: tuple[str, ...] = ()
+
+
+def _advertisement(data: Any) -> Advertisement:
+    lifetime = data["router_lifetime"]
+    if (
+        lifetime is not None
+        and lifetime != "auto"
+        and (
+            type(lifetime) is not int
+            or (lifetime != 0 and not MAX_RA_INTERVAL <= lifetime <= 9000)
+        )
+    ):
+        raise ValueError("invalid router lifetime")
+    domains = tuple(_text(name) for name in _list(data["search_domains"]))
+    if any(
+        not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in name.split(".")
+        )
+        for name in domains
+    ):
+        raise ValueError("invalid DNS search domain")
+    prefixes = tuple(
+        StaticPrefix(
+            _network(item["network"]),
+            _flag(item["on_link"]),
+            _flag(item["autonomous"]),
+            _uint(item["preferred"], 32),
+            _range(item["valid"], MAX_RA_INTERVAL, INFINITE - 1),
+        )
+        for item in _list(data["prefixes"])
+    )
+    if any(
+        item.preferred > item.valid
+        or (item.autonomous and IPv6Network(item.network).prefixlen != 64)
+        for item in prefixes
+    ):
+        raise ValueError("invalid static prefix policy")
+    return Advertisement(
+        _text(data["interface"]),
+        _link(data["device"]),
+        prefixes,
+        lifetime,
+        tuple(_rdnss(server) for server in _list(data["servers"])),
+        domains,
+        tuple(
+            str(IPv6Interface(_text(address))) for address in _list(data["addresses"])
+        ),
+    )
+
+
+def _rdnss(value: Any) -> str:
+    server = IPv6Address(_text(value))
+    if (
+        server.scope_id is not None
+        or server.is_loopback
+        or server.is_unspecified
+        or server.is_multicast
+        or server.ipv4_mapped is not None
+    ):
+        raise ValueError("invalid RDNSS server")
+    return str(server)
+
+
+def _network(value: Any) -> str:
+    return str(IPv6Network(_text(value)))
+
+
+@dataclass(frozen=True)
+class Policy:
+    upstream: str | None
+    device: str | None
+    duid: str | None
     raw_duid: str | None
     prefix_only: bool
-    scope: str
+    scope: str | None
     associations: tuple[Association, ...]
     ra: tuple[str, ...]
+    advertisements: tuple[Advertisement, ...] = ()
+    static_networks: tuple[str, ...] = ()
+
+    @property
+    def ra_devices(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(set(self.ra) | {item.device for item in self.advertisements})
+        )
 
     @property
     def lease_dir(self) -> Path:
+        if self.scope is None:
+            raise ValueError("there is no DHCPv6-PD lease scope")
         return STATE_ROOT / f"leases-{self.scope}"
 
     @property
     def lease_file(self) -> Path:
+        if self.device is None:
+            raise ValueError("there is no DHCPv6-PD WAN")
         return self.lease_dir / f"{self.device}.lease6"
 
     @property
@@ -126,7 +225,7 @@ class Policy:
         return tuple(
             sorted(
                 {sub.device for ia in self.associations for sub in ia.subnets}
-                | set(self.ra)
+                | set(self.ra_devices)
             )
         )
 
@@ -143,6 +242,20 @@ class Policy:
                     "prefix_only": self.prefix_only,
                     "scope": self.scope,
                     "ra": list(self.ra),
+                    **(
+                        {
+                            "advertisements": [
+                                asdict(item) for item in self.advertisements
+                            ]
+                        }
+                        if self.advertisements
+                        else {}
+                    ),
+                    **(
+                        {"static_networks": list(self.static_networks)}
+                        if self.static_networks
+                        else {}
+                    ),
                     "associations": [
                         {
                             "iaid": ia.iaid,
@@ -173,13 +286,23 @@ class Policy:
         if data.get("managed") != MARKER:
             raise ValueError("policy is not managed by Kavernis")
         policy = cls(
-            upstream=_text(data["upstream"]),
-            device=_link(data["device"]),
-            duid=_choice(data["duid"], ("auto", "ll", "llt", "uuid", "raw")),
+            upstream=_optional_text(data["upstream"]),
+            device=_link(data["device"]) if data["device"] is not None else None,
+            duid=(
+                _choice(data["duid"], ("auto", "ll", "llt", "uuid", "raw"))
+                if data["duid"] is not None
+                else None
+            ),
             raw_duid=_optional_text(data["raw_duid"]),
             prefix_only=_flag(data["prefix_only"]),
-            scope=_scope(data["scope"]),
+            scope=_scope(data["scope"]) if data["scope"] is not None else None,
             ra=tuple(_link(name) for name in _list(data["ra"])),
+            advertisements=tuple(
+                _advertisement(item) for item in _list(data.get("advertisements", []))
+            ),
+            static_networks=tuple(
+                _network(item) for item in _list(data.get("static_networks", []))
+            ),
             associations=tuple(
                 Association(
                     _uint(item["iaid"], 32),
@@ -198,8 +321,25 @@ class Policy:
                 for item in _list(data["associations"])
             ),
         )
-        if not re.fullmatch(r"[a-z][a-z0-9-]*", policy.upstream):
+        if policy.device is None:
+            if (
+                policy.upstream is not None
+                or policy.associations
+                or policy.ra
+                or policy.duid is not None
+                or policy.scope is not None
+            ):
+                raise ValueError("delegation policy has no WAN")
+        elif policy.upstream is None or not re.fullmatch(
+            r"[a-z][a-z0-9-]*", policy.upstream
+        ):
             raise ValueError("invalid logical interface identity")
+        if len({item.device for item in policy.advertisements}) != len(
+            policy.advertisements
+        ):
+            raise ValueError("duplicate router advertisement interface")
+        if policy.device is not None and (policy.duid is None or policy.scope is None):
+            raise ValueError("DHCPv6-PD requires a DUID and lease scope")
         if (policy.duid == "raw") != (policy.raw_duid is not None):
             raise ValueError("raw DUID value does not match the DUID type")
         return policy
@@ -302,6 +442,16 @@ class Deprecated:
     device: str
     network: str
     until: int
+    on_link: bool = True
+    autonomous: bool = True
+    ifindex: int | None = None
+
+
+@dataclass(frozen=True)
+class StaticAnnouncement:
+    device: str
+    prefix: StaticPrefix
+    ifindex: int
 
 
 @dataclass(frozen=True)
@@ -325,6 +475,8 @@ class RaRecord:
     default_route: bool
     signalled_pid: int | None = None
     signalled: float | None = None
+    router_lifetimes: tuple[tuple[str, int], ...] = ()
+    config_hash: str | None = None
 
 
 @dataclass
@@ -334,6 +486,7 @@ class State:
     allocations: list[Allocation] = field(default_factory=list)
     installing: list[Allocation] = field(default_factory=list)
     deprecated: list[Deprecated] = field(default_factory=list)
+    static_seen: list[StaticAnnouncement] = field(default_factory=list)
     issues: dict[int, list[Issue]] = field(default_factory=dict)
     ra: RaRecord | None = None
     reason: str | None = None
@@ -350,6 +503,7 @@ class State:
                 "allocations": [asdict(item) for item in self.allocations],
                 "installing": [asdict(item) for item in self.installing],
                 "deprecated": [asdict(item) for item in self.deprecated],
+                "static_seen": [asdict(item) for item in self.static_seen],
                 "issues": {
                     str(iaid): [asdict(issue) for issue in items]
                     for iaid, items in sorted(self.issues.items())
@@ -376,6 +530,14 @@ class State:
             allocations=[Allocation(**item) for item in _list(data["allocations"])],
             installing=[Allocation(**item) for item in _list(data["installing"])],
             deprecated=[Deprecated(**item) for item in _list(data["deprecated"])],
+            static_seen=[
+                StaticAnnouncement(
+                    _link(item["device"]),
+                    StaticPrefix(**item["prefix"]),
+                    _uint(item["ifindex"], 31),
+                )
+                for item in _list(data.get("static_seen", []))
+            ],
             issues={
                 int(iaid): [Issue(**issue) for issue in _list(items)]
                 for iaid, items in dict(data["issues"]).items()
@@ -387,6 +549,11 @@ class State:
                 default_route=_flag(ra["default_route"]),
                 signalled_pid=ra["signalled_pid"],
                 signalled=ra["signalled"],
+                config_hash=_optional_text(ra.get("config_hash")),
+                router_lifetimes=tuple(
+                    (_link(name), _uint(lifetime, 16))
+                    for name, lifetime in ra.get("router_lifetimes", [])
+                ),
             )
             if ra is not None
             else None,
@@ -691,24 +858,34 @@ def link_snapshot() -> dict[str, dict[str, Any]]:
 class Routes:
     connected: frozenset[tuple[str, str]]
     upstream_default: bool
+    default_devices: frozenset[str] = frozenset()
+    forwarding: bool = True
 
 
-def route_snapshot(wan: str) -> Routes:
+def route_snapshot(wan: str | None) -> Routes:
     routes = json.loads(
         command("/usr/sbin/ip", "-6", "-j", "route", "show", "table", "main")
     )
     connected = frozenset(
-        (route["dev"], route["dst"])
+        (route["dev"], str(IPv6Network(route["dst"])))
         for route in routes
-        if route.get("protocol") == "kernel" and "dev" in route and "dst" in route
+        if route.get("protocol") == "kernel"
+        and "dev" in route
+        and route.get("dst") not in (None, "default")
     )
-    default = any(
-        route.get("dst") == "default"
-        and route.get("dev") == wan
+    defaults = frozenset(
+        route["dev"]
+        for route in routes
+        if route.get("dst") == "default"
+        and route.get("type", "unicast") == "unicast"
+        and route.get("dev")
         and "linkdown" not in route.get("flags", ())
-        for route in routes
     )
-    return Routes(connected, default)
+    try:
+        forwarding = FORWARDING.read_text().strip() == "1"
+    except OSError:
+        forwarding = False
+    return Routes(connected, wan is not None and wan in defaults, defaults, forwarding)
 
 
 def usable_addresses(link: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -790,6 +967,7 @@ def allocate(
         if item["scope"] == "global" and not owned_address(item)
     ]
     leases = snapshot.prefixes if snapshot else ()
+    foreign.extend(IPv6Network(network) for network in policy.static_networks)
     active = [
         (IPv6Network(lease.network), lease)
         for lease in leases
@@ -854,8 +1032,13 @@ def allocate(
                     lease.valid,
                 )
             )
-    wan = links.get(policy.device)
-    if not policy.prefix_only and snapshot and wan is not None:
+    wan = links.get(policy.device) if policy.device is not None else None
+    if (
+        policy.device is not None
+        and not policy.prefix_only
+        and snapshot
+        and wan is not None
+    ):
         for lease in snapshot.addresses:
             if remaining(lease.valid, instant):
                 address = IPv6Interface(lease.network)
@@ -887,27 +1070,173 @@ def _lifetime(deadline: int, instant: int) -> str:
     return "forever" if deadline == INFINITE else str(remaining(deadline, instant))
 
 
+@dataclass(frozen=True)
+class EffectiveRA:
+    static: tuple[StaticAnnouncement, ...]
+    router_lifetimes: tuple[tuple[str, int], ...]
+    reachable_lans: frozenset[str]
+    withdrawn: tuple[Deprecated, ...]
+
+
+def effective_ra(
+    policy: Policy,
+    state: State,
+    links: Mapping[str, dict[str, Any]],
+    routes: Routes,
+    announced: list[tuple[str, str, int, int]],
+    instant: int,
+) -> EffectiveRA:
+    """Only use ready LANs and prefixes with a usable address and connected route."""
+    static: list[StaticAnnouncement] = []
+    ready: set[str] = set()
+    for item in policy.advertisements:
+        link = links.get(item.device)
+        if (
+            link is None
+            or not {"UP", "LOWER_UP"} <= set(link.get("flags", ()))
+            or _local_link_address(link) is None
+        ):
+            continue
+        ready.add(item.device)
+        networks = {
+            str(IPv6Interface((entry["local"], entry["prefixlen"])).network)
+            for entry in usable_addresses(link)
+            if entry["scope"] == "global"
+            and not owned_address(entry)
+            and str(IPv6Interface((entry["local"], entry["prefixlen"])))
+            in item.addresses
+        }
+        static.extend(
+            StaticAnnouncement(item.device, prefix, link["ifindex"])
+            for prefix in item.prefixes
+            if prefix.network in networks
+            and (item.device, prefix.network) in routes.connected
+        )
+
+    overrides = {item.device: item for item in policy.advertisements}
+    static_devices = {item.device for item in static if item.prefix.preferred}
+    delegated_devices = {device for device, _, _, _ in announced}
+    upstreams = {
+        device
+        for device in routes.default_devices - set(policy.ra_devices)
+        if "LOWER_UP" in links.get(device, {}).get("flags", ())
+    }
+    lifetimes = []
+    for device in policy.ra_devices:
+        entry = overrides.get(device)
+        choice = entry.router_lifetime if entry else None
+        lifetime = 0
+        if routes.forwarding:
+            if choice is None:
+                if device in delegated_devices and routes.upstream_default:
+                    lifetime = ROUTER_LIFETIME
+            elif (device in static_devices or device in delegated_devices) and (
+                isinstance(choice, int) or upstreams
+            ):
+                lifetime = choice if isinstance(choice, int) else ROUTER_LIFETIME
+        lifetimes.append((device, lifetime))
+
+    configured = {
+        (item.device, prefix.network)
+        for item in policy.advertisements
+        for prefix in item.prefixes
+    }
+    active = {(device, network) for device, network, _, _ in announced} | configured
+    withdrawn = tuple(
+        item
+        for item in state.deprecated
+        if item.until > instant
+        and (item.device, item.network) not in active
+        and (
+            item.ifindex == links.get(item.device, {}).get("ifindex")
+            if item.ifindex is not None
+            else item.device in policy.ra_devices
+        )
+    )
+    return EffectiveRA(tuple(static), tuple(lifetimes), frozenset(ready), withdrawn)
+
+
+def _track_static(
+    policy: Policy, state: State, effective: EffectiveRA, instant: int
+) -> None:
+    configured = {
+        (item.device, prefix.network)
+        for item in policy.advertisements
+        for prefix in item.prefixes
+    }
+    tracked = {(item.device, item.prefix.network): item for item in state.static_seen}
+    for key in tracked.keys() - configured:
+        item = tracked.pop(key)
+        state.deprecated.append(
+            Deprecated(
+                item.device,
+                item.prefix.network,
+                instant + min(item.prefix.valid, DEPRECATION_WINDOW),
+                item.prefix.on_link,
+                item.prefix.autonomous,
+                item.ifindex,
+            )
+        )
+    for item in effective.static:
+        tracked[item.device, item.prefix.network] = item
+    state.static_seen = [tracked[key] for key in sorted(tracked)]
+    state.deprecated = [
+        item
+        for item in state.deprecated
+        if item.ifindex is None or (item.device, item.network) not in configured
+    ]
+
+
 def radvd_key(
     announced: list[tuple[str, str, int, int]],
     deprecated: list[Deprecated],
     policy: Policy,
     default_route: bool,
+    effective: EffectiveRA | None = None,
 ) -> str:
-    """Identify an RA configuration by deadlines, not by the countdown values.
-
-    Rendered lifetimes shrink every second; only a change of the prefix set, a
-    renewed deadline, a deprecation or the default route warrants a reload.
-    """
+    """Identify an RA configuration by deadlines, without counting down on disk."""
     return hashlib.sha256(
         json.dumps(
             [
                 sorted(announced),
-                sorted((item.device, item.network, item.until) for item in deprecated),
+                [
+                    asdict(item)
+                    for item in sorted(
+                        deprecated,
+                        key=lambda value: (value.device, value.network, value.until),
+                    )
+                ],
                 list(policy.ra),
                 default_route,
+                [asdict(item) for item in policy.advertisements],
+                [
+                    [asdict(item) for item in effective.static],
+                    effective.router_lifetimes,
+                    sorted(effective.reachable_lans),
+                ]
+                if effective
+                else None,
             ]
         ).encode()
     ).hexdigest()
+
+
+def _render_prefix(prefix: StaticPrefix, *, decrement: bool) -> tuple[str, ...]:
+    on_link = "on" if prefix.on_link else "off"
+    autonomous = "on" if prefix.autonomous else "off"
+    dynamic = "on" if decrement else "off"
+    valid = "infinity" if prefix.valid == INFINITE else str(prefix.valid)
+    preferred = "infinity" if prefix.preferred == INFINITE else str(prefix.preferred)
+    return (
+        f"  prefix {prefix.network} {{",
+        f"    AdvValidLifetime {valid};",
+        f"    AdvPreferredLifetime {preferred};",
+        f"    AdvOnLink {on_link};",
+        f"    AdvAutonomous {autonomous};",
+        f"    DecrementLifetimes {dynamic};",
+        f"    DeprecatePrefix {dynamic};",
+        "  };",
+    )
 
 
 def render_radvd(
@@ -916,19 +1245,20 @@ def render_radvd(
     deprecated: list[Deprecated],
     default_route: bool,
     instant: int,
+    effective: EffectiveRA | None = None,
 ) -> str:
-    """The radvd configuration for the prefixes that are currently usable.
-
-    The router advertises itself as a default router only while it has both a
-    prefix on the link and an upstream default route (RFC 7084 G-4, L-4).
-    Withdrawn prefixes are announced with zero lifetimes for a bounded time
-    (L-13) so one interface's change never disturbs another interface.
-    """
-    contents: list[str] = [MARKER]
-    for device in policy.ra:
+    """Compose the static, leased and deprecated options in one LAN block."""
+    contents = [MARKER]
+    overrides = {item.device: item for item in policy.advertisements}
+    lifetimes = dict(effective.router_lifetimes) if effective is not None else {}
+    extra_lans = {item.device for item in deprecated if item.ifindex is not None}
+    for device in sorted(set(policy.ra_devices) | extra_lans):
         prefixes = [item for item in announced if item[0] == device]
-        withdrawn = [item for item in deprecated if item.device == device]
-        lifetime = ROUTER_LIFETIME if prefixes and default_route else 0
+        lifetime = (
+            lifetimes.get(device, 0)
+            if effective
+            else (ROUTER_LIFETIME if prefixes and default_route else 0)
+        )
         contents.extend(
             (
                 f"interface {device} {{",
@@ -940,35 +1270,47 @@ def render_radvd(
             )
         )
         for _, network, preferred, valid in sorted(prefixes):
-            valid_text = _lifetime(valid, instant).replace("forever", "infinity")
-            preferred_text = _lifetime(preferred, instant).replace(
-                "forever", "infinity"
-            )
             contents.extend(
-                (
-                    f"  prefix {network} {{",
-                    f"    AdvValidLifetime {valid_text};",
-                    f"    AdvPreferredLifetime {preferred_text};",
-                    "    AdvOnLink on;",
-                    "    AdvAutonomous on;",
-                    "    DecrementLifetimes on;",
-                    "    DeprecatePrefix on;",
-                    "  };",
+                _render_prefix(
+                    StaticPrefix(
+                        network,
+                        True,
+                        True,
+                        remaining(preferred, instant),
+                        remaining(valid, instant),
+                    ),
+                    decrement=True,
                 )
             )
-        for item in sorted(withdrawn, key=lambda value: value.network):
+        if effective:
+            for static in effective.static:
+                if static.device == device:
+                    contents.extend(_render_prefix(static.prefix, decrement=False))
+
+        withdrawn = {item.network: item for item in deprecated if item.device == device}
+        for network, item in sorted(withdrawn.items()):
             contents.extend(
-                (
-                    f"  prefix {item.network} {{",
-                    "    AdvValidLifetime 0;",
-                    "    AdvPreferredLifetime 0;",
-                    "    AdvOnLink on;",
-                    "    AdvAutonomous on;",
-                    "    DecrementLifetimes off;",
-                    "    DeprecatePrefix off;",
-                    "  };",
+                _render_prefix(
+                    StaticPrefix(network, item.on_link, item.autonomous, 0, 0),
+                    decrement=False,
                 )
             )
+
+        config = overrides.get(device)
+        if (
+            config is not None
+            and effective is not None
+            and device in effective.reachable_lans
+        ):
+            for address in config.servers:
+                contents.append(
+                    f"  RDNSS {address} {{ AdvRDNSSLifetime {ROUTER_LIFETIME}; }};"
+                )
+            if config.search_domains:
+                domains = " ".join(config.search_domains)
+                contents.append(
+                    f"  DNSSL {domains} {{ AdvDNSSLLifetime {ROUTER_LIFETIME}; }};"
+                )
         contents.append("};")
     return "\n".join(contents) + "\n"
 
@@ -1035,14 +1377,7 @@ def _reload_radvd(state: State, *, supervise: bool) -> bool:
         "--signal=HUP",
         RA_UNIT,
     )
-    state.ra = RaRecord(
-        record.key,
-        record.written,
-        record.prefixes,
-        record.default_route,
-        pid,
-        time.monotonic(),
-    )
+    state.ra = replace(record, signalled_pid=pid, signalled=time.monotonic())
     return False
 
 
@@ -1054,17 +1389,57 @@ def ra_config(policy: Policy) -> None:
         links = link_snapshot()
         routes = route_snapshot(policy.device)
         announced = _announced(policy, state, links, routes, instant)
+        _publish_ra(policy, state, links, routes, announced, instant, force=True)
+        save_state(state)
+
+
+def _publish_ra(
+    policy: Policy,
+    state: State,
+    links: Mapping[str, dict[str, Any]],
+    routes: Routes,
+    announced: list[tuple[str, str, int, int]],
+    instant: int,
+    *,
+    force: bool = False,
+) -> None:
+    effective = effective_ra(policy, state, links, routes, announced, instant)
+    _track_static(policy, state, effective, instant)
+    effective = effective_ra(policy, state, links, routes, announced, instant)
+    key = radvd_key(
+        announced, list(effective.withdrawn), policy, routes.upstream_default, effective
+    )
+    if (
+        force
+        or state.ra is None
+        or state.ra.key != key
+        or not radvd_config_matches(state.ra)
+    ):
         text = render_radvd(
-            policy, announced, state.deprecated, routes.upstream_default, instant
+            policy,
+            announced,
+            list(effective.withdrawn),
+            routes.upstream_default,
+            instant,
+            effective,
         )
         install_radvd(text)
         state.ra = RaRecord(
-            radvd_key(announced, state.deprecated, policy, routes.upstream_default),
+            key,
             time.monotonic(),
             tuple((device, network) for device, network, _, _ in announced),
             routes.upstream_default,
+            router_lifetimes=effective.router_lifetimes,
+            config_hash=hashlib.sha256(text.encode()).hexdigest(),
         )
-        save_state(state)
+
+
+def radvd_config_matches(record: RaRecord) -> bool:
+    try:
+        actual = (RUNTIME / "radvd.conf").read_bytes()
+    except OSError:
+        return False
+    return hashlib.sha256(actual).hexdigest() == record.config_hash
 
 
 def _announced(
@@ -1155,6 +1530,10 @@ def _sync_lease(policy: Policy, state: State, reason: str | None) -> None:
     lease (expiry, release, an unusable stored lease). Carrier loss, a stop or a
     crash leave it, and so leave the lease: its lifetimes keep counting down.
     """
+    if policy.device is None:
+        state.lease = None
+        state.recheck_lease = False
+        return
     if reason in ACQUIRED:
         _learn_lease(policy, state, reason)
         return
@@ -1301,7 +1680,7 @@ def reconcile(
     for item in retired:
         network = str(IPv6Interface(item.address).network)
         if (
-            item.device in policy.ra
+            item.device in policy.ra_devices
             and item.iaid != -1
             and (item.device, network) not in still
             and (item.device, network) not in known
@@ -1340,7 +1719,7 @@ def reconcile(
 
     # radvd: pending DAD or a missing connected route is transient, not an error.
     deferred = False
-    if policy.ra:
+    if policy.ra_devices:
         announced = _announced(policy, state, links, routes, instant)
         usable = {(device, network) for device, network, _, _ in announced}
         for item in kept:
@@ -1358,28 +1737,13 @@ def reconcile(
                         True,
                     )
                 )
-        ra_key = radvd_key(announced, state.deprecated, policy, routes.upstream_default)
-        if (
-            state.ra is None
-            or state.ra.key != ra_key
-            or not (RUNTIME / "radvd.conf").exists()
-        ):
-            install_radvd(
-                render_radvd(
-                    policy,
-                    announced,
-                    state.deprecated,
-                    routes.upstream_default,
-                    instant,
-                )
-            )
-            state.ra = RaRecord(
-                ra_key,
-                time.monotonic(),
-                tuple((device, network) for device, network, _, _ in announced),
-                routes.upstream_default,
-            )
+        _publish_ra(policy, state, links, routes, announced, instant)
         deferred = _reload_radvd(state, supervise=supervise)
+    elif state.ra is not None or (RUNTIME / "radvd.conf").exists():
+        state.ra = None
+        state.static_seen.clear()
+        state.deprecated.clear()
+        (RUNTIME / "radvd.conf").unlink(missing_ok=True)
 
     state.issues = issues
     state.generation += 1
@@ -1426,6 +1790,81 @@ def reconcile_once(
     with locked():
         state = load_state()
         return reconcile(policy, state, reason, supervise=supervise)
+
+
+def verify_ra(policy: Policy) -> None:
+    """Wait for a live radvd process and dispatch any required configuration reload."""
+    cutoff = time.monotonic() + 8
+    while time.monotonic() < cutoff:
+        reconcile_once(policy)
+        with locked():
+            state = load_state()
+            record = state.ra
+            pid, age = radvd_main()
+            if (
+                pid is not None
+                and record is not None
+                and age >= RADVD_SETTLE
+                and (
+                    time.monotonic() - age >= record.written
+                    or (
+                        record.signalled_pid == pid
+                        and record.signalled is not None
+                        and time.monotonic() - record.signalled >= 0.25
+                    )
+                )
+            ):
+                return
+        time.sleep(0.1)
+    raise ValueError("radvd did not stay running with the effective configuration")
+
+
+def withdraw_ra(policy: Policy) -> None:
+    """Offer final zero-lifetime PIOs before removing the entire authority."""
+    with locked():
+        state = load_state()
+        instant = now()
+        links = link_snapshot()
+        supplied = set(state.ra.prefixes if state.ra else ())
+        for item in state.allocations:
+            network = str(IPv6Interface(item.address).network)
+            validity = remaining(item.valid, instant)
+            if (item.device, network) in supplied and validity:
+                state.deprecated.append(
+                    Deprecated(
+                        item.device,
+                        network,
+                        instant + min(validity, DEPRECATION_WINDOW),
+                        ifindex=item.ifindex,
+                    )
+                )
+        withdrawal = replace(policy, ra=(), advertisements=())
+        routes = route_snapshot(policy.device)
+        effective = effective_ra(withdrawal, state, links, routes, [], instant)
+        _track_static(withdrawal, state, effective, instant)
+        effective = effective_ra(withdrawal, state, links, routes, [], instant)
+        if not effective.withdrawn:
+            return
+        install_radvd(
+            render_radvd(
+                withdrawal,
+                [],
+                list(effective.withdrawn),
+                False,
+                instant,
+                effective,
+            )
+        )
+        state.ra = RaRecord("", time.monotonic(), (), False)
+        cutoff = time.monotonic() + RADVD_SETTLE + 1
+        while _reload_radvd(state, supervise=False):
+            if time.monotonic() >= cutoff:
+                raise ValueError("radvd could not reload the final prefix withdrawal")
+            time.sleep(0.1)
+        save_state(state)
+    # Give radvd's signal handler time to load the configuration before systemd
+    # asks it to send its shutdown advertisements.
+    time.sleep(0.25)
 
 
 def retire(policy: Policy) -> None:
@@ -1506,14 +1945,16 @@ def watch(
         signal.signal(signal.SIGINT, stop),
     )
     previous_fd = signal.set_wakeup_fd(wake_write.fileno(), warn_on_full_buffer=False)
+    owned_monitor = monitor is None
     if monitor is None:
         monitor = _netlink()
-    waiting: list[socket.socket] = (
-        [wake_read] if monitor is None else [wake_read, monitor]
-    )
+    watching = selectors.DefaultSelector()
     delay = RETRY_FIRST
     completed = 0
     try:
+        watching.register(wake_read, selectors.EVENT_READ)
+        if monitor is not None:
+            watching.register(monitor, selectors.EVENT_READ)
         while not stopping and (passes is None or completed < passes):
             completed += 1
             try:
@@ -1531,7 +1972,7 @@ def watch(
                 break
             delay = RETRY_FIRST if outcome.converged else min(delay * 2, RETRY_MAX)
             timeout = outcome.wake if outcome.converged else min(outcome.wake, delay)
-            ready, _, _ = select.select(waiting, [], [], timeout)
+            ready = {event.fileobj for event, _ in watching.select(timeout)}
             if wake_read in ready:
                 break
             if monitor is not None and monitor in ready:
@@ -1542,8 +1983,11 @@ def watch(
         signal.set_wakeup_fd(previous_fd)
         signal.signal(signal.SIGTERM, previous[0])
         signal.signal(signal.SIGINT, previous[1])
+        watching.close()
         wake_read.close()
         wake_write.close()
+        if owned_monitor and monitor is not None:
+            monitor.close()
 
 
 def _drain(monitor: socket.socket) -> None:
@@ -1586,6 +2030,8 @@ def client_duid(policy: Policy) -> str:
         return (
             b"\x00\x04" + uuid5(NAMESPACE_OID, f"kavernis-dhcpv6:{machine}").bytes
         ).hex(":")
+    if policy.device is None:
+        raise ValueError("there is no DHCPv6-PD WAN")
     mac_address = SYS_NET / policy.device / "address"
     mac = bytes.fromhex(mac_address.read_text().strip().replace(":", ""))
     if len(mac) != 6 or not any(mac):
@@ -1629,8 +2075,10 @@ def bind_leases_to_identity(policy: Policy, duid: str) -> None:
 
 
 def start(policy: Policy) -> None:
-    if Path("/proc/sys/net/ipv6/conf/all/forwarding").read_text().strip() != "1":
+    if FORWARDING.read_text().strip() != "1":
         raise ValueError("enable global IPv6 forwarding before starting DHCPv6-PD")
+    if policy.device is None:
+        raise ValueError("there is no DHCPv6-PD WAN")
     ethernet_wan(policy.device)
     duid = client_duid(policy)
     # dhcpcd 10.1.0 silently ignores a --duid value it cannot parse and falls
@@ -1675,6 +2123,10 @@ def main() -> None:
         ra_config(policy)
     elif action == "reconcile":
         reconcile_once(policy)
+    elif action == "verify-ra":
+        verify_ra(policy)
+    elif action == "withdraw-ra":
+        withdraw_ra(policy)
     elif action == "retire":
         retire(policy)
     elif action == "stopped":

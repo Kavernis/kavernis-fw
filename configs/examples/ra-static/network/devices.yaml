@@ -1,0 +1,21 @@
+version: 2
+
+devices:
+  - id: lan-trunk
+    type: physical
+    name: enp2s0
+
+  - id: users-vlan
+    type: vlan
+    name: users.10
+    vlan: {parent: lan-trunk, tag: 10}
+
+  - id: lab-vlan
+    type: vlan
+    name: lab.20
+    vlan: {parent: lan-trunk, tag: 20}
+
+  - id: iot-vlan
+    type: vlan
+    name: iot.30
+    vlan: {parent: lan-trunk, tag: 30}

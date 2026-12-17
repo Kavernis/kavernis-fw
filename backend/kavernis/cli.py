@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from itertools import islice
 from pathlib import Path
 
-from kavernis.backends.dhcpv6_pd import PrefixDelegationError
+from kavernis.backends.dhcpv6_pd import RA_UNIT, PrefixDelegationError
 from kavernis.backends.network_runtime import RuntimeVerificationError
 from kavernis.backends.networkd import NetworkdApplyError
 from kavernis.config.errors import ConfigurationError
@@ -232,6 +232,12 @@ def _print_risk_warning(
 
 
 NOTICE_TEXT = {
+    NetworkNotice.ROUTER_ADVERTISEMENT_EXPOSURE: (
+        "NOTICE: Router Advertisements can configure addresses, routers and DNS on "
+        "LAN clients. With IPv6 forwarding enabled, global addresses can be "
+        "reachable from external networks. Kavernis leaves packet filtering to "
+        "the administrator."
+    ),
     NetworkNotice.DELEGATED_PREFIX_EXPOSURE: (
         "NOTICE: DHCPv6 prefix delegation gives the delegated LANs globally "
         "routable IPv6 prefixes. Without a filtering policy suited to your network, "
@@ -314,6 +320,8 @@ def _print_activation_summary(
     )
     if candidate.delegation is not None:
         print("DHCPv6-PD client activated. Use status network for lease and RA state.")
+    if RA_UNIT in candidate.services:
+        print("radvd activated. Use status network for effective RA configuration.")
     for warning in warnings:
         print(f"Warning: {warning}", file=sys.stderr)
 
@@ -381,6 +389,7 @@ def _print_candidate(
         print()
     if candidate.delegation is not None:
         _print_delegation(candidate.delegation)
+    if candidate.services:
         print("  Native artifacts " + ", ".join(sorted(candidate.services)))
         print()
         for filename, content in sorted(candidate.service_review.items()):
@@ -462,6 +471,7 @@ def _print_status(status: NetworkStatus) -> None:
     for item in status.drift:
         print(f"Drift: {item.kind.value} {item.filename}")
     _print_runtime(status)
+    _print_ra_status(status)
     print("DHCPv6 Prefix Delegation")
     if status.delegation is None:
         print("  Unconfigured in the applied revision")
@@ -485,6 +495,36 @@ def _print_status(status: NetworkStatus) -> None:
         print("  Verified by this report: " + "; ".join(pd.verified))
     if pd.assumed:
         print("  Not verified (presumed): " + "; ".join(pd.assumed))
+
+
+def _print_ra_status(status: NetworkStatus) -> None:
+    print("IPv6 Router Advertisements")
+    if not status.advertisements:
+        print("  Unconfigured in the applied revision")
+    if status.ra_pending:
+        print("  Pending desired policy " + ", ".join(status.ra_pending))
+    for item in status.advertisements:
+        print(f"  {item.interface} ({item.device}), enabled in applied policy")
+        print(f"    radvd {item.service}, {item.state}")
+        lifetime = (
+            "unknown" if item.router_lifetime is None else f"{item.router_lifetime}s"
+        )
+        print(f"    Default router {item.router_policy}, effective lifetime {lifetime}")
+        for prefix in item.prefixes:
+            flags = f"L={int(prefix.on_link)}, A={int(prefix.autonomous)}"
+            phase = "supplied" if prefix.supplied else "pending observation"
+            print(
+                f"    {prefix.network} ({prefix.source}, {flags}, {phase}), "
+                f"preferred {prefix.preferred}s, valid {prefix.valid}s"
+            )
+        if item.dns.servers or item.dns.search_domains:
+            dns = "supplied" if item.dns_supplied else "pending observation"
+            if item.dns.servers:
+                print(f"    RDNSS ({dns}) " + ", ".join(map(str, item.dns.servers)))
+            if item.dns.search_domains:
+                print(f"    DNSSL ({dns}) " + ", ".join(item.dns.search_domains))
+        for warning in item.warnings:
+            print(f"    Warning: {warning}")
 
 
 def _print_runtime(status: NetworkStatus) -> None:

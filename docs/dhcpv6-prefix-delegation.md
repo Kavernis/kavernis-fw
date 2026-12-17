@@ -75,11 +75,13 @@ The protocol has separate IAID namespaces for IA_NA and IA_PD. The WAN
 uses link-local DHCPv6 and can receive its IPv6 default and on-link routes
 from upstream Router Advertisements.
 
-Set downstream IPv6 mode to `delegated`. This declares dynamic ownership
-without configuring static IPv6 addresses. Set `router_advertisements: true`
+Set downstream IPv6 mode to `delegated`. Static `addresses` remain optional
+and can supply a ULA on the same LAN. Set `router_advertisements: true`
 on LANs where clients should learn a router and SLAAC prefixes. The
 upstream `subnets[].interface` reference is the sole assignment authority.
 Each delegated logical interface must appear exactly once. RA defaults off.
+Use [the RA policy](ipv6-router-advertisements.md) to add static prefixes,
+DNS, or a deliberate default-router policy on the same LAN.
 
 | Field | Meaning |
 | --- | --- |
@@ -133,7 +135,8 @@ and choose `raw` when it must also survive a NIC replacement or a reinstall.
 
 Three units cooperate. dhcpcd owns DHCPv6 and the lease file; `noconfigure` keeps it
 away from the kernel. The reconciler owns the addresses and the radvd
-configuration. radvd advertises.
+configuration. radvd advertises. Static prefixes, where configured, share this
+instance with the delegated prefixes and retain their independent lifetimes.
 
 The lifecycle hook learns the lease when dhcpcd confirms it (`BOUND6`, `RENEW6`,
 `REBIND6`, `REBOOT6`) and anchors its lifetimes to the boot clock. The reconciler
@@ -154,7 +157,7 @@ no signal.
 | LAN carrier lost | nothing: an address does not need carrier, and radvd follows the link itself |
 | LAN link-local address not ready | only when `suffix: 0` derives the address from it. The allocation completes by itself when it appears |
 | duplicate address detection pending | the prefix is announced once DAD finishes, without waiting for a renewal |
-| upstream IPv6 default route lost or restored | radvd is reloaded at once; the router is a default router only while it has both a prefix on the link and an upstream default route (RFC 7084 G-4, G-5, L-4) |
+| upstream IPv6 default route lost or restored | the default delegated RA policy reloads radvd and advertises a default only with a usable delegated prefix and a WAN default route (RFC 7084 G-4, G-5, L-4) |
 | lease expires | the kernel removes the addresses at the granted time even if nothing runs; the reconciler then retires the state |
 | radvd stopped or crashed | systemd restarts it; the reconciler daemon (and only it, never a dhcpcd hook, which would undo a deliberate stop) also restarts it if it stays down. Its configuration is regenerated with the time left, so an old countdown is never replayed. A reload is held back for two seconds after radvd starts: it installs its SIGHUP handler late and an early signal would kill it |
 | a lease file dated in the future | not trusted: the clock went backwards and its age cannot be told, so it would otherwise look freshly granted. It is used once dhcpcd writes a Reply under a sane clock |

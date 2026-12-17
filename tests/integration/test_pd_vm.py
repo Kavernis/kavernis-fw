@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 import yaml
-from kavernis.backends import dhcpv6_pd, pd_runtime
+from kavernis.backends import dhcpv6_pd, networkd, pd_runtime
 from kavernis.backends.dhcpv6_pd import (
     RA_SERVICE,
     RECONCILER_SERVICE,
@@ -65,7 +65,7 @@ from pd_topology import (
 
 
 @pytest.fixture
-def pd_vm(tmp_path):
+def pd_vm(tmp_path, request):
     marker = Path("/run/kavernis-disposable-networkd-test-vm")
     if os.environ.get("KAVERNIS_DISPOSABLE_NETWORKD_VM") != "1" or not marker.is_file():
         pytest.skip("requires explicitly designated disposable systemd-networkd VM")
@@ -77,9 +77,9 @@ def pd_vm(tmp_path):
             == "installed"
         )
 
-    native = Path("/run/systemd/network")
+    native = Path(getattr(request, "param", "/run/systemd/network"))
     services = backend()
-    assert not list(native.glob("10-kavernis-*"))
+    assert not networkd.installed_artifacts(native)
     assert not services.installed()
     assert not any(path.exists() for path in STATE_DIRECTORIES)
     assert not ({ISP, CLIENT} & set(run("ip", "netns", "list").stdout.split()))

@@ -3,6 +3,7 @@ from enum import Enum
 from ipaddress import IPv4Interface, IPv6Interface
 
 from kavernis.models.prefix_delegation import PrefixDelegation
+from kavernis.models.router_advertisement import RouterAdvertisement
 
 
 class IPv4AddressMode(Enum):
@@ -84,7 +85,7 @@ class IPv6Settings:
     mode: IPv6AddressMode
     addresses: tuple[IPv6Interface, ...] = ()
     delegation: PrefixDelegation | None = None
-    router_advertisements: bool = False
+    router_advertisements: bool | RouterAdvertisement = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, IPv6AddressMode):
@@ -95,12 +96,28 @@ class IPv6Settings:
             raise TypeError("IPv6 addresses must be a tuple of IPv6Interface values")
         if len({address.ip for address in self.addresses}) != len(self.addresses):
             raise ValueError("duplicate static IPv6 address")
-        if (self.mode is IPv6AddressMode.STATIC) != (bool(self.addresses)):
-            raise ValueError("static IPv6 requires addresses; other modes forbid it")
+        if self.mode is IPv6AddressMode.STATIC and not self.addresses:
+            raise ValueError("static IPv6 requires addresses")
+        if self.addresses and self.mode not in (
+            IPv6AddressMode.STATIC,
+            IPv6AddressMode.DELEGATED,
+        ):
+            raise ValueError("IPv6 addresses require static or delegated mode")
         if self.delegation is not None and self.mode is not IPv6AddressMode.DHCP6:
             raise ValueError("IPv6 prefix delegation requests require dhcp6 mode")
-        if self.router_advertisements and self.mode is not IPv6AddressMode.DELEGATED:
-            raise ValueError("IPv6 router advertisements require delegated mode")
+        if self.ra.enabled:
+            if self.mode not in (IPv6AddressMode.STATIC, IPv6AddressMode.DELEGATED):
+                raise ValueError(
+                    "IPv6 router advertisements require static or delegated mode"
+                )
+            self.ra.static_prefixes(
+                self.addresses, delegated=self.mode is IPv6AddressMode.DELEGATED
+            )
+
+    @property
+    def ra(self) -> RouterAdvertisement:
+        value = self.router_advertisements
+        return RouterAdvertisement(value) if isinstance(value, bool) else value
 
 
 @dataclass(frozen=True)

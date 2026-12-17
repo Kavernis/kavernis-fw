@@ -175,7 +175,7 @@ configuration, topology and the physical administrative state are still
 checked. DHCPv6-PD service and lease observations retain their existing
 status and lifecycle.
 
-## Dynamic prefix delegation
+## IPv6 prefix delegation and Router Advertisements
 
 IP family settings can carry a DHCPv6 client identity and immutable IA and
 LAN allocation policies. Topology resolves the logical references and rejects
@@ -185,8 +185,9 @@ syntax; the CLI presents it and the service backend renders from it.
 
 One network revision therefore has two native artifact owners. The networkd
 backend owns `10-kavernis-*` files. The DHCPv6-PD service backend owns the
-`dhcpv6-pd/` artifacts: the dhcpcd configuration, the typed policy, the lifecycle
-script and three units. They share the revision, the recorded hashes and bytes,
+`dhcpv6-pd/` artifacts: the typed policy, the lifecycle script and the required
+units. The dhcpcd configuration and client unit belong only to delegations.
+Static RA uses the same runtime policy, worker and radvd unit. They share the revision, the recorded hashes and bytes,
 drift inspection and one transaction, whose order core alone decides
 (`core/network_activation.py`, described in
 [network application safety](network-application-safety.md)). Neither backend
@@ -196,7 +197,13 @@ or firewall backend joins the same way.
 At run time the dhcpcd lifecycle hook, a reconciler daemon and radvd turn the
 server's lease into addresses and advertisements. Dynamic values live in the
 lease file and in `/run/kavernis-pd`; renewals never touch desired YAML, Git or
-the applied receipts. The [DHCPv6-PD guide](dhcpv6-prefix-delegation.md)
+the applied receipts. The worker also consumes static PIO, DNS and default-router
+policy generated from logical interfaces. Under one runtime lock it resolves
+usable static addresses, connected routes, and any leased allocations into a
+single radvd configuration. The candidate records stable policy and unit bytes;
+effective lifetimes and radvd observation remain runtime data. The
+[RA guide](ipv6-router-advertisements.md) covers defaults and validation. The
+[DHCPv6-PD guide](dhcpv6-prefix-delegation.md)
 documents the lifecycle, the ownership boundary and the status.
 
 ## The applied baseline

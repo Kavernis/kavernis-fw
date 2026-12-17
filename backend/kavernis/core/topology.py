@@ -133,6 +133,7 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
                     f"interface {interface.id}: IPv6 requires an MTU "
                     f"of at least {MIN_IPV6_MTU}"
                 )
+    _validate_ra(model)
     _validate_delegation(model)
     _validate_routing(model)
     return replace(
@@ -145,6 +146,29 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
             routes=tuple(sorted(model.routing.routes, key=lambda item: item.id)),
         ),
     )
+
+
+def _validate_ra(model: NetworkModel) -> None:
+    for interface in model.interfaces:
+        ipv6 = interface.addressing.ipv6
+        if not ipv6.ra.enabled:
+            continue
+        prefixes = ipv6.ra.static_prefixes(
+            ipv6.addresses,
+            delegated=ipv6.mode is IPv6AddressMode.DELEGATED,
+        )
+        for other in model.interfaces:
+            if other.id == interface.id:
+                continue
+            for prefix in prefixes:
+                if any(
+                    prefix.prefix.overlaps(address.network)
+                    for address in other.addressing.ipv6.addresses
+                ):
+                    raise ValueError(
+                        f"interface {interface.id}: RA prefix {prefix.prefix} "
+                        f"overlaps static IPv6 addressing on {other.id}"
+                    )
 
 
 def _validate_delegation(model: NetworkModel) -> None:

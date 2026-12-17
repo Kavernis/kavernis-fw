@@ -53,7 +53,7 @@ class FakeServices:
     def prepare(self, desired, installed):
         self._step("prepare", dict(desired), dict(installed))
 
-    def quiesce(self, installed):
+    def quiesce(self, installed, desired=None, *, structural=False):
         self._step("quiesce")
 
     def withdraw(self, installed):

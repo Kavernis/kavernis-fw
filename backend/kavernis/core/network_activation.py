@@ -25,6 +25,7 @@ from kavernis.core.network_candidate import NetworkCandidate
 from kavernis.core.network_transition import NetworkTransitionPlan
 from kavernis.models.network import NetworkModel
 from kavernis.models.prefix_delegation import DelegationStatus
+from kavernis.models.router_advertisement import RouterAdvertisementStatus
 from kavernis.state.models import ApplyCommit, ArtifactDrift, CommitPhase
 
 
@@ -43,7 +44,13 @@ class ServiceBackend(Protocol):
         self, desired: Mapping[str, str], installed: Mapping[str, bytes]
     ) -> None: ...
 
-    def quiesce(self, installed: Mapping[str, bytes]) -> None: ...
+    def quiesce(
+        self,
+        installed: Mapping[str, bytes],
+        desired: Mapping[str, bytes] | None = None,
+        *,
+        structural: bool = False,
+    ) -> None: ...
 
     def withdraw(self, installed: Mapping[str, bytes]) -> None: ...
 
@@ -60,6 +67,10 @@ class ServiceBackend(Protocol):
     def collect_garbage(self, applied: Mapping[str, str]) -> list[str]: ...
 
     def observe(self, applied: Mapping[str, bytes]) -> DelegationStatus | None: ...
+
+    def observe_ra(
+        self, applied: Mapping[str, bytes]
+    ) -> tuple[RouterAdvertisementStatus, ...]: ...
 
 
 def activate_network(
@@ -102,7 +113,11 @@ def activate_network(
     try:
         if changed:
             touched = True
-            services.quiesce(installed)
+            services.quiesce(
+                installed,
+                desired,
+                structural=transition_plan.has_structural_operations,
+            )
         backend.activate(
             candidate.networkd,
             directory,
