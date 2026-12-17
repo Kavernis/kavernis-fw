@@ -175,6 +175,26 @@ def observed_links(state):
     return {link.name: link for link in state.inspector.inspect(10).links}
 
 
+def test_admin_disable_preserves_vlan_bridge_and_l3_intent(vm_network):
+    state = vm_network
+    devices = devices_by_id(state)
+    desired_interfaces = state.paths.interfaces_path.read_bytes()
+    devices["test-nic"]["enabled"] = False
+    write_devices(state, devices)
+    state.apply(confirmed=True)
+    links = observed_links(state)
+    assert links["kv-test-a"].admin_up is False
+    assert links["kv-test-vlan"].parent == "kv-test-a"
+    assert links["kv-test-vlan"].master == "kv-test-br"
+    assert state.paths.interfaces_path.read_bytes() == desired_interfaces
+    del devices["test-nic"]["enabled"]
+    write_devices(state, devices)
+    state.apply(confirmed=True)
+    links = observed_links(state)
+    assert links["kv-test-a"].admin_up is True
+    assert "192.0.2.1/24" in links["kv-test-br"].addresses
+
+
 def ifindex(name):
     (link,) = json.loads(command("ip", "-j", "link", "show", "dev", name).stdout)
     return link["ifindex"]

@@ -110,13 +110,15 @@ print(next(iter(devices)) if len(devices) == 1 else "")
 validate_dependencies() {
     local missing=()
     local program
-    for program in python3 pytest ip journalctl timeout git; do
+    for program in python3 pytest ip ethtool journalctl timeout git; do
         command -v "$program" >/dev/null || missing+=("$program")
     done
     python3 - <<'PY' || missing+=("python modules: jinja2,pydantic,yaml")
 import jinja2, pydantic, yaml
 PY
     ((${#missing[@]} == 0)) || die "missing test dependencies: ${missing[*]}"
+    modinfo e1000e >/dev/null 2>&1 || [[ -d /sys/module/e1000e ]] \
+        || die "the active Debian kernel lacks the e1000e test NIC driver"
 }
 
 capture_network_json() {
@@ -171,6 +173,7 @@ for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
         key, value = line.split("=", 1)
         release[key] = value.strip('"')
 systemd = subprocess.run(["systemctl", "--version"], text=True, capture_output=True)
+ethtool = subprocess.run(["ethtool", "--version"], text=True, capture_output=True)
 pd_packages = {}
 for package in ("dhcpcd-base", "radvd", "dnsmasq-base"):
     version = subprocess.run(
@@ -187,6 +190,7 @@ Path(os.environ["OUTPUT_DIR"], "metadata.json").write_text(json.dumps({
     "git_commit": revision["commit"], "git_branch": revision["branch"],
     "debian_version": release.get("VERSION_ID", "unknown"),
     "kernel_version": platform.release(),
+    "ethtool_version": ethtool.stdout.strip() if ethtool.returncode == 0 else "unknown",
     "dhcpv6_pd_packages": pd_packages,
     "systemd_version": systemd.stdout.splitlines()[0] if systemd.returncode == 0 else "unknown",
 }, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -223,6 +227,8 @@ set -e
 capture_network_json "$output_dir/network-after.json" || collection_status=$?
 journalctl -u systemd-networkd.service --since "$started_at" --no-pager \
     >"$output_dir/networkd-journal.log" 2>&1 || collection_status=$?
+journalctl -u systemd-udevd.service --since "$started_at" --no-pager \
+    >"$output_dir/udev-journal.log" 2>&1 || collection_status=$?
 journalctl -u kavernis-dhcpv6-pd.service -u kavernis-dhcpv6-pd-reconciler.service \
     -u kavernis-dhcpv6-pd-ra.service \
     --since "$started_at" --no-pager >"$output_dir/dhcpv6-pd-journal.log" 2>&1 \

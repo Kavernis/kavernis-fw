@@ -7,6 +7,7 @@ from enum import StrEnum
 from kavernis.core.network_transition import (
     MtuChange,
     NetworkTransitionPlan,
+    PhysicalChange,
     TransitionOperation,
 )
 from kavernis.state.models import ArtifactDrift
@@ -34,10 +35,19 @@ class NetworkApplyRisk:
     drift: tuple[ArtifactDrift, ...]
     mtu_changes: tuple[MtuChange, ...] = ()
     notices: tuple[NetworkNotice, ...] = ()
+    physical_changes: tuple[PhysicalChange, ...] = ()
+    # Statements about the target that could not be verified. Never blocking.
+    advisories: tuple[str, ...] = ()
 
     @property
     def requires_confirmation(self) -> bool:
-        return bool(self.artifacts or self.operations or self.drift or self.mtu_changes)
+        return bool(
+            self.artifacts
+            or self.operations
+            or self.drift
+            or self.mtu_changes
+            or self.physical_changes
+        )
 
 
 class NetworkRiskAcknowledgementRequired(RuntimeError):
@@ -55,6 +65,7 @@ def assess_apply_risk(
     drift: tuple[ArtifactDrift, ...],
     notices: tuple[NetworkNotice, ...] = (),
     is_service: Callable[[str], bool] = lambda _: False,
+    advisories: tuple[str, ...] = (),
 ) -> NetworkApplyRisk:
     """Flag any native content change, structural operation, or drift repair.
 
@@ -72,5 +83,11 @@ def assess_apply_risk(
         if applied.get(filename) != candidate.get(filename)
     )
     return NetworkApplyRisk(
-        changes, transition.operations, drift, transition.mtu_changes, notices
+        changes,
+        transition.operations,
+        drift,
+        transition.mtu_changes,
+        notices,
+        transition.physical_changes,
+        advisories,
     )

@@ -86,13 +86,13 @@ EOF
 
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y \
-    systemd systemd-resolved iproute2 git python3 python3-pytest \
+    linux-image-amd64 systemd systemd-resolved iproute2 ethtool git python3 python3-pytest \
     python3-jinja2 python3-pydantic python3-yaml dhcpcd radvd dnsmasq-base
 
 # The native campaign needs both vendor units to exercise boot conflicts.
 systemctl disable --now dhcpcd.service radvd.service
 
-cat > /etc/systemd/network/10-kavernis-management.network <<EOF
+cat > /etc/systemd/network/10-vm-management.network <<EOF
 [Match]
 Name=$management_interface
 
@@ -127,7 +127,7 @@ networkctl list
 ip -j addr
 ip -j route
 networkctl status "$management_interface" |
-    grep -F '/etc/systemd/network/10-kavernis-management.network' >/dev/null \
+    grep -F '/etc/systemd/network/10-vm-management.network' >/dev/null \
     || die "management interface is not controlled by Kavernis networkd configuration"
 systemctl is-active NetworkManager.service >/dev/null 2>&1 && die "NetworkManager is still active"
 systemctl is-active networking.service >/dev/null 2>&1 && die "ifupdown networking service is still active"

@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from kavernis.backends import dhcpv6_pd
+from kavernis.backends.network_links import EthernetIdentity
 from kavernis.backends.networkd import NetworkdConfiguration, generate
 from kavernis.models.delegation_view import ResolvedDelegation, resolve_delegation
 from kavernis.models.network import NetworkModel
@@ -33,9 +34,12 @@ class NetworkCandidate:
         return {**self.networkd.files, **self.services}
 
 
-def build_candidate(model: NetworkModel) -> NetworkCandidate:
+def build_candidate(
+    model: NetworkModel,
+    ethernet_identities: Mapping[str, EthernetIdentity] | None = None,
+) -> NetworkCandidate:
     """Generate and validate every native artifact for a resolved model."""
-    networkd = generate(model)
+    networkd = generate(model, ethernet_identities)
     services = dhcpv6_pd.generate(model)
     dhcpv6_pd.validate(services)
     return NetworkCandidate(

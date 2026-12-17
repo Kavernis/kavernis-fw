@@ -1,9 +1,16 @@
 """Network resource schemas; cross-resource rules belong to core topology."""
 
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Any, Literal, Self, TypeVar
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticCustomError
 
@@ -16,7 +23,13 @@ from kavernis.config.addressing import (
 from kavernis.config.errors import ConfigurationError
 from kavernis.config.gateways import GatewayConfig
 from kavernis.config.routes import RouteConfig
-from kavernis.models.device import MAX_BRIDGE_MTU, MAX_MTU, MIN_MTU
+from kavernis.models.device import (
+    MAX_BRIDGE_MTU,
+    MAX_MTU,
+    MAX_SPEED_MBPS,
+    MIN_MTU,
+    MIN_SPEED_MBPS,
+)
 
 Identifier = Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")]
 DeviceName = Annotated[
@@ -36,6 +49,14 @@ VirtualName = Annotated[
         json_schema_extra={"not": {"enum": [".", ".."]}},
     ),
 ]
+MAC_PATTERN = r"^[0-9A-Fa-f][02468AaCcEe](?::[0-9A-Fa-f]{2}){5}$"
+ExplicitBool = Annotated[bool, Field(strict=True)] | SkipJsonSchema[None]
+
+
+def _require_explicit_value(value: Any) -> Any:
+    if value is None:
+        raise ValueError("omit the field to leave it unmanaged")
+    return value
 
 
 class StrictConfig(BaseModel):
@@ -82,9 +103,86 @@ class BaseDeviceConfig(StrictConfig):
         return value
 
 
+class EthernetConfig(StrictConfig):
+    """A forced mode is fully specified; with autonegotiation the link decides."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "if": {
+                "anyOf": [
+                    {"required": ["speed"]},
+                    {"required": ["duplex"]},
+                    {
+                        "required": ["autonegotiation"],
+                        "properties": {"autonegotiation": {"const": False}},
+                    },
+                ]
+            },
+            "then": {
+                "required": ["autonegotiation", "speed", "duplex"],
+                "properties": {"autonegotiation": {"const": False}},
+            },
+        }
+    )
+    autonegotiation: ExplicitBool = Field(default_factory=lambda: None)
+    speed: (
+        Annotated[int, Field(strict=True, ge=MIN_SPEED_MBPS, le=MAX_SPEED_MBPS)]
+        | SkipJsonSchema[None]
+    ) = Field(default_factory=lambda: None)
+    duplex: Literal["half", "full"] | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+    wake_on_lan: ExplicitBool = Field(default_factory=lambda: None)
+
+    _explicit = field_validator(
+        "autonegotiation", "speed", "duplex", "wake_on_lan", mode="before"
+    )(_require_explicit_value)
+
+    @model_validator(mode="after")
+    def validate_forced_mode(self) -> Self:
+        forced = (self.speed, self.duplex)
+        if any(value is not None for value in forced) and (
+            self.autonegotiation is not False
+        ):
+            raise ValueError("speed and duplex require autonegotiation: false")
+        # With autonegotiation off and a missing speed or duplex, the result
+        # depends on the driver's current link state, which Kavernis cannot know.
+        if self.autonegotiation is False and any(value is None for value in forced):
+            raise ValueError("autonegotiation: false requires both speed and duplex")
+        return self
+
+
 class PhysicalDeviceConfig(BaseDeviceConfig):
     type: Literal["physical"]
     name: DeviceName
+    mac_address: (
+        Annotated[
+            str,
+            Field(
+                strict=True,
+                pattern=MAC_PATTERN,
+                json_schema_extra={
+                    "not": {"const": "00:00:00:00:00:00"},
+                },
+            ),
+        ]
+        | SkipJsonSchema[None]
+    ) = Field(default_factory=lambda: None)
+    enabled: ExplicitBool = Field(default_factory=lambda: None)
+    ethernet: EthernetConfig | SkipJsonSchema[None] = Field(
+        default_factory=lambda: None
+    )
+
+    _explicit = field_validator("mac_address", "enabled", "ethernet", mode="before")(
+        _require_explicit_value
+    )
+
+    @field_validator("mac_address")
+    @classmethod
+    def validate_mac(cls, value: str) -> str:
+        if value == "00:00:00:00:00:00":
+            raise ValueError("the all-zero MAC address is invalid")
+        return value.lower()
 
     @field_validator("name")
     @classmethod

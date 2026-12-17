@@ -16,6 +16,7 @@ from kavernis.models.device import (
     PhysicalSettings,
     VLANSettings,
 )
+from kavernis.models.interface import IPv6AddressMode
 from kavernis.models.network import NetworkModel
 
 
@@ -84,6 +85,16 @@ class MtuChange:
 
 
 @dataclass(frozen=True)
+class PhysicalChange:
+    device_id: str
+    device_name: str
+    property: str
+    before: str | bool | int | None
+    after: str | bool | int | None
+    affected: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class NetworkTransitionPlan:
     """Validated operations and identities scoped to one apply transaction."""
 
@@ -93,6 +104,8 @@ class NetworkTransitionPlan:
     candidate_virtual_names: tuple[str, ...]
     recovery_virtual_names: tuple[str, ...]
     mtu_changes: tuple[MtuChange, ...] = ()
+    physical_changes: tuple[PhysicalChange, ...] = ()
+    physical_ifindices: tuple[tuple[str, int], ...] = ()
 
     @property
     def requires_lifecycle(self) -> bool:
@@ -135,10 +148,13 @@ def classify_transitions(
         elif (
             before != after
             and before.name == after.name
-            and isinstance(before.settings, BridgeSettings)
-            and isinstance(after.settings, BridgeSettings)
+            and isinstance(before.settings, (BridgeSettings, PhysicalSettings))
+            and type(before.settings) is type(after.settings)
         ):
-            kind, detail = TransitionKind.RELOAD, "update bridge settings in place"
+            kind, detail = (
+                TransitionKind.RELOAD,
+                f"update {after.kind.value} settings in place",
+            )
         elif before != after:
             kind, detail = TransitionKind.REPLACE, f"change {before} to {after}"
         elif previous == desired:
@@ -160,7 +176,8 @@ def plan_transition(
     new = {device.id: device for device in desired.devices}
 
     if previous:
-        issues = topology_issues(previous, observed)
+        retired = _absent_retirements(previous, desired, observed)
+        issues = topology_issues(_without_retired(previous, retired), observed)
         if issues:
             raise UnsupportedNetworkTransition(
                 "Applied topology does not match Linux; cannot safely plan a "
@@ -168,6 +185,14 @@ def plan_transition(
             )
 
     links = {link.name: link for link in observed.links}
+    physical_ifindices = []
+    for name in sorted({change.device_name for change in draft.physical_changes}):
+        target = links.get(name)
+        if target is None or target.ifindex is None or target.ifindex <= 0:
+            raise UnsupportedNetworkTransition(
+                f"cannot identify physical device {name}"
+            )
+        physical_ifindices.append((name, target.ifindex))
     for device in new.values():
         link = links.get(device.name)
         if (
@@ -242,6 +267,61 @@ def plan_transition(
         draft,
         operations=operations,
         recovery_virtual_names=_recovery_names(draft, old, new),
+        physical_ifindices=tuple(physical_ifindices),
+    )
+
+
+def _absent_retirements(
+    previous: NetworkModel, desired: NetworkModel, observed: NetworkRuntimeSnapshot
+) -> frozenset[str]:
+    """Physical declarations that may be dropped because their NIC is gone.
+
+    A declaration of hardware that still exists is never retired: its settings
+    are removed instead. Nothing here touches Linux; the declaration only stops
+    being managed. Devices layered on the missing NIC would also be gone, so
+    they must be dealt with first.
+    """
+    remaining = {device.id for device in desired.devices}
+    present = {link.name for link in observed.links}
+    retired = set()
+    for device in previous.devices:
+        if not isinstance(device.settings, PhysicalSettings):
+            continue
+        if device.id in remaining:
+            continue
+        if device.name in present:
+            raise UnsupportedNetworkTransition(
+                f"physical device '{device.id}' still exists as {device.name} and "
+                "cannot be retired; keep its declaration and remove its settings"
+            )
+        layered = sorted(
+            other.id
+            for other in previous.devices
+            if (
+                isinstance(other.settings, VLANSettings)
+                and other.settings.parent == device.id
+            )
+            or (
+                isinstance(other.settings, BridgeSettings)
+                and device.id in other.settings.members
+            )
+        )
+        if layered:
+            raise UnsupportedNetworkTransition(
+                f"physical device '{device.id}' is absent and cannot be retired "
+                f"while {', '.join(layered)} depend on it"
+            )
+        retired.add(device.id)
+    return frozenset(retired)
+
+
+def _without_retired(model: NetworkModel, retired: frozenset[str]) -> NetworkModel:
+    return replace(
+        model,
+        devices=tuple(item for item in model.devices if item.id not in retired),
+        interfaces=tuple(
+            item for item in model.interfaces if item.device not in retired
+        ),
     )
 
 
@@ -267,13 +347,15 @@ def draft_transition(
                 f"{before.kind.value} to {after.kind.value}"
             )
         if before is not None and isinstance(before.settings, PhysicalSettings):
-            if after is None or after.name != before.name:
+            # Retirement needs the runtime: see _absent_retirements().
+            if after is not None and after.name != before.name:
                 raise UnsupportedNetworkTransition(
-                    f"physical device '{identifier}' cannot be removed or recreated"
+                    f"physical device '{identifier}' cannot be renamed or recreated"
                 )
 
     operations = _structural_operations(old, new)
     mtu_changes = []
+    physical_changes: list[PhysicalChange] = []
     for identifier, device in sorted(new.items()):
         before = old.get(identifier)
         previous_mtu = before.mtu if before and before.name == device.name else None
@@ -281,6 +363,36 @@ def draft_transition(
             mtu_changes.append(
                 MtuChange(identifier, device.name, previous_mtu, device.mtu)
             )
+        if isinstance(device.settings, PhysicalSettings):
+            old_settings = (
+                before.settings
+                if before and isinstance(before.settings, PhysicalSettings)
+                else PhysicalSettings()
+            )
+            changes = [
+                (key, old_value, new_value)
+                for (key, old_value), (_, new_value) in zip(
+                    physical_properties(old_settings),
+                    physical_properties(device.settings),
+                    strict=True,
+                )
+                if old_value != new_value
+            ]
+            if changes:
+                affected = set(affected_resources(desired, identifier))
+                if previous is not None:
+                    affected.update(affected_resources(previous, identifier))
+                physical_changes.extend(
+                    PhysicalChange(
+                        identifier,
+                        device.name,
+                        key,
+                        old_value,
+                        new_value,
+                        tuple(sorted(affected)),
+                    )
+                    for key, old_value, new_value in changes
+                )
     previous_virtual_names = tuple(
         sorted(
             device.name
@@ -302,7 +414,53 @@ def draft_transition(
         candidate_virtual_names,
         (),
         tuple(mtu_changes),
+        tuple(physical_changes),
     )
+
+
+def physical_properties(
+    settings: PhysicalSettings,
+) -> tuple[tuple[str, str | int | bool | None], ...]:
+    ethernet = settings.ethernet
+    return (
+        ("enabled", settings.enabled),
+        ("mac_address", settings.mac_address),
+        ("ethernet.autonegotiation", ethernet.autonegotiation),
+        ("ethernet.speed", ethernet.speed),
+        ("ethernet.duplex", ethernet.duplex),
+        ("ethernet.wake_on_lan", ethernet.wake_on_lan),
+    )
+
+
+def affected_resources(model: NetworkModel, identifier: str) -> tuple[str, ...]:
+    affected = {identifier}
+    for device in model.devices:
+        if (
+            isinstance(device.settings, VLANSettings)
+            and device.settings.parent == identifier
+        ):
+            affected.add(device.id)
+    for device in model.devices:
+        if isinstance(device.settings, BridgeSettings) and affected.intersection(
+            device.settings.members
+        ):
+            affected.add(device.id)
+    interfaces = [
+        interface for interface in model.interfaces if interface.device in affected
+    ]
+    resources = {
+        f"device {device.id}"
+        for device in model.devices
+        if device.id in affected and device.id != identifier
+    }
+    resources.update(f"interface {interface.id}" for interface in interfaces)
+    if any(
+        interface.addressing.ipv6.delegation is not None
+        or interface.addressing.ipv6.mode is IPv6AddressMode.DELEGATED
+        for interface in interfaces
+    ):
+        resources.add("DHCPv6-PD")
+    return tuple(sorted(resources))
 
 
 def validate_transition(

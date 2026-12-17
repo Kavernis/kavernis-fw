@@ -181,7 +181,8 @@ def test_single_64_pd_renew_renumber_and_expire(pd_vm, tmp_path):
     network = "2001:db8:20:"
     wait_for(lambda: status(state) and status(state).state == "bound")
     wait_for(lambda: any(ip.startswith(network) for ip in addresses("vlan10", CLIENT)))
-    assert status(state).ra.startswith("configured and loaded")
+    # Prefix readiness and a default-router advertisement converge separately.
+    wait_for(lambda: status(state).ra.startswith("configured and loaded"))
     ipv4 = wait_for(
         lambda: next((ip for ip in addresses(WAN) if ip.startswith("192.0.2.")), None)
     )
@@ -250,14 +251,27 @@ def test_single_64_pd_renew_renumber_and_expire(pd_vm, tmp_path):
     )
     check()
 
-    # The server stops answering: the lease is allowed to run out by itself.
+    # The server stops answering. dhcpcd logs expiry and unlinks the lease,
+    # after which Kavernis is awaiting a prefix again. The expired status is
+    # only observable while the expired lease file is still present.
+    policy = pd_runtime.Policy.from_json(backend().path(dhcpv6_pd.POLICY).read_text())
+    wait_for(policy.lease_file.is_file)
+    expiry_window = run("date", "--utc", "--iso-8601=seconds").stdout.strip()
     lease(state, {})
+    wait_for(
+        lambda: f"{WAN}: DHCPv6 lease expired" in journal(SERVICE, since=expiry_window)
+    )
+    wait_for(lambda: not policy.lease_file.exists())
     wait_for(
         lambda: (
             not any(ip.startswith("2001:db8:21:") for ip in addresses("kv-pd-lan10"))
         )
     )
-    wait_for(lambda: status(state).state == "expired")
+    current = wait_for(
+        lambda: (report := status(state)).state == "awaiting prefix" and report
+    )
+    assert current.associations
+    assert all(not ia.prefixes and not ia.allocations for ia in current.associations)
     check()
     state.rollback(before_pd, confirmed=True)
     assert status(state) is None

@@ -14,6 +14,22 @@ from kavernis.models.interface import IPv4AddressMode, IPv6AddressMode
 from kavernis.models.network import NetworkModel
 
 
+def _validate_physical_mac_addresses(model: NetworkModel) -> None:
+    """Two managed NICs must never be told to use the same Ethernet address."""
+    owners: dict[str, str] = {}
+    for device in model.devices:
+        settings = device.settings
+        if not isinstance(settings, PhysicalSettings) or settings.mac_address is None:
+            continue
+        mac = settings.mac_address.lower()
+        if mac in owners:
+            raise ValueError(
+                f"device {device.id}: MAC address {mac} is already configured "
+                f"for device {owners[mac]}"
+            )
+        owners[mac] = device.id
+
+
 def resolve_topology(model: NetworkModel) -> NetworkModel:
     """Validate the whole intent, including callers constructing domain objects."""
     for label, values in (
@@ -26,6 +42,7 @@ def resolve_topology(model: NetworkModel) -> NetworkModel:
     ):
         if len(values) != len(set(values)):
             raise ValueError(f"duplicate {label}")
+    _validate_physical_mac_addresses(model)
     devices = {d.id: d for d in model.devices}
     dependencies: dict[str, set[str]] = {}
     for device in model.devices:

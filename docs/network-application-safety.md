@@ -188,6 +188,87 @@ interrupts remote access remains applied until an administrator changes it or
 requests a manual rollback. Manual rollback validates and reapplies a previous
 desired revision under the same ownership and acknowledgement rules.
 
+## Physical Ethernet activation
+
+Changing or removing an explicit MAC, enabled state, autonegotiation,
+forced speed, duplex or Wake-on-LAN setting requires `--confirm`. The plan
+identifies dependent devices, logical interfaces and DHCPv6-PD where present.
+`ActivationPolicy=always-down` changes the kernel administrative state during
+networkd reconfiguration and keeps it down afterwards. `true` or omission
+restores normal activation. Kavernis verifies the resulting administrative
+flag independently of carrier. Disabling the management link can drop the
+session immediately.
+
+udev processes Ethernet settings from `.link`. A successful
+`networkctl reload` activates `.network` policy and can leave the prior
+`.link` generation active. Kavernis installs the exact new `.link` bytes
+transactionally and reports deferred activation. It never resets an in-use
+NIC or sends udev events to force convergence. Reboot or reinitialize the
+specific NIC during maintenance and verify `status network`. If early boot
+uses network configuration embedded in an initramfs, include the updated
+policy there according to the host's initramfs setup.
+
+A forced mode sets `autonegotiation: false` with both `speed` and `duplex`;
+with either missing, the driver's current link state would decide the result.
+Plan and apply warn when the driver's modes or Wake-on-LAN support cannot be
+observed, or when a BASE-T speed of 1 Gb/s or more would be forced. A forced
+mode that the peer or hardware rejects is only seen at the next initialization,
+and Kavernis cannot revert that for a host reached through the same NIC; keep
+console or out-of-band access for such a change.
+
+When available, reported link modes and Wake-on-LAN capabilities are checked
+before installation. Advertised mode support does not establish that forcing
+that mode works. After activation, a selected policy with an observable
+mismatch is reported as failed to converge. Speed and duplex verification
+needs carrier. Driver, tooling and permission limits may leave properties
+unobservable. Diagnose selection, udev logs, the driver and the peer rather
+than assuming a fallback mode. Magic-packet configuration can be observed
+on supported drivers. Actual wake from suspend or power-off requires testing
+on the specific NIC, firmware and platform. [systemd.link 257](https://www.freedesktop.org/software/systemd/man/257/systemd.link.html)
+
+Removing a property releases its explicit management. Effective MAC or
+driver settings may remain live until reinitialization or longer according to
+the driver and remaining system policy. Kavernis does not set a replacement
+value, and the apply output names each released property. Status reports a
+released policy as selected by udev until the next initialization event, and
+afterwards an effective MAC that differs from the permanent address. Other
+released values have no known default and cannot be reported as retained.
+
+A transaction fails on Ethernet verification only for devices whose properties
+or `.link` it changed. A divergence elsewhere, such as a Wake-on-LAN flag
+changed by hand, is reported as a warning and remains in status. Foreign udev
+rules are not parsed; their effect on a selected policy is what status reports.
+
+### Replacing a NIC
+
+The applied `.link` and `.network` name the hardware by udev path and permanent
+MAC. A different NIC at the same kernel name never inherits them. While the
+device still declares `mac_address`, `enabled` or `ethernet`, plan, apply and
+rollback stop with the recorded and observed identities. To replace the NIC:
+
+1. Remove `mac_address`, `enabled` and `ethernet` from the device and apply with
+   `--confirm`. This needs no identity, so it works for replaced hardware and
+   deletes only Kavernis-owned `.link` files.
+2. Declare the settings again and apply with `--confirm`. This binds the new
+   hardware. Reboot or reinitialize it as usual.
+
+If the NIC is gone and nothing else is layered on it, remove the whole physical
+declaration, with its logical interfaces, and apply with `--confirm`. A
+declaration that still has VLANs or bridge ports is not retired: remove those
+first, or restore the hardware. If the NIC is present, its declaration is kept.
+
+An interruption between the removal of a superseded `.link` and the installation
+of its successor leaves no Kavernis policy for that NIC rather than two. Status
+reports the missing file as drift, and the next apply installs it.
+
+The applied receipt records durable installation and verified networkd
+activation. It can coexist with pending or unobservable Ethernet runtime
+activation. A detected activation failure during the transaction leaves the
+prior receipt in place. Recovery restores exact pre-transaction files.
+Rollback restores the requested YAML and runs the normal pipeline.
+An intervening udev event may leave its live settings in place, and carrier,
+leases or remote connectivity may take additional time to return.
+
 ## Supported and rejected transitions
 
 Implemented structural lifecycle operations cover initial VLAN/bridge creation,
@@ -264,8 +345,9 @@ not included in the transition plan. A `kavernis plan network` preview displays
 the ordered operations. Before a first applied baseline exists, the preview is
 declarative and physical adoption is checked during apply.
 
-Rejected before native mutation: retiring, renaming, or recreating a physical
-device declaration; adopting a missing/enslaved/non-physical link; an unowned
+Rejected before native mutation: retiring a physical declaration whose NIC still
+exists, retiring one that still carries VLANs or bridge ports, renaming or
+recreating a physical device declaration; adopting a missing/enslaved/non-physical link; an unowned
 virtual name collision; any applied-topology drift; or a transition whose device
 identity cannot be established safely. Rollback uses the same checks **before
 replacing live YAML**.

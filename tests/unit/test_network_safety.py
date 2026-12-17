@@ -56,8 +56,8 @@ def test_verification_failure_recovers_without_advancing_applied(
     )
     original = state.inspector.inspect
 
-    def inspect(timeout):
-        snap = original(timeout)
+    def inspect(timeout, ethernet=()):
+        snap = original(timeout, ethernet)
         return replace(
             snap,
             links=tuple(
@@ -259,8 +259,8 @@ def test_structural_rollback_executes_lifecycle_before_desired_replacement(
     state.paths.devices_path.write_text(yaml.safe_dump(data))
     original = state.inspector.inspect
 
-    def observed(timeout):
-        snap = original(timeout)
+    def observed(timeout, ethernet=()):
+        snap = original(timeout, ethernet)
         if not (state.paths.networkd_path / "10-kavernis-virtual.netdev").exists():
             return snap
         if virtual == "vlan":
@@ -597,7 +597,7 @@ def test_network_lock_remains_held_during_verification(tmp_path, monkeypatch, na
         with pytest.raises(LockUnavailableError), network_lock(state.paths.lock_path):
             pytest.fail("lock released before verification")
         verified.append(True)
-        original(*args, **kwargs)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(core, "verify_runtime", verify)
     state.apply(confirmed=True)

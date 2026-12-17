@@ -33,6 +33,24 @@ Assertions inspect `ip` JSON, `ip -d`,
 `networkctl`, and the Kavernis runtime inspector, rather than treating
 generated files as proof of activation.
 
+The host wrapper adds two emulated PCIe e1000e adapters on separate QEMU
+user-mode networks. The second starts disconnected. Ethernet tests identify
+each by its permanent MAC and driver, and check that neither carries the
+default route. The virtio adapter carries management SSH. Ethernet tests
+check administrative state, carrier, kernel
+operstate, counters, runtime MAC and permanent MAC, udev selection, release,
+and recovery after an injected post-activation failure. Only the dedicated
+downed test NIC receives a scoped udev add event. Forced modes and Wake-on-LAN
+flags are checked where the driver and virtual PHY expose the relevant
+capabilities. Real cable and peer behavior, multi-gigabit forced modes and
+wake from a powered-down physical host require hardware testing.
+
+The general networkd tests install into `/run/systemd/network` and the PD
+reboot scenario uses `/usr/local/lib/systemd/network`. Ethernet identity,
+ownership, and reboot tests also use the production path
+`/etc/systemd/network` inside the disposable guest. Initramfs inclusion
+requires a separate boot-image test.
+
 ## Validation status
 
 Results are observations of specific campaigns, not guarantees.
@@ -44,9 +62,19 @@ Results are observations of specific campaigns, not guarantees.
 | `f89e007`, first expanded PD campaign | Debian 13, systemd-networkd 257.13, Linux 6.12.121, dhcpcd 10.1.0, radvd 2.20 | 47 passed, 3 fixture failures, 2 reboot phases deferred |
 | `53afb53`, expanded standard campaign after fixture fixes | Same Debian 13 platform, fresh disposable libvirt overlay | 50 passed, 2 reboot phases deferred |
 | `f64d8d8`, DHCPv6-PD reboot scenario | Same Debian 13 platform, real reboot of a disposable libvirt guest | Both phases passed |
+| `59e5e9f`, Ethernet and network regression campaign, 2026-12-16 | Debian 13, systemd 257.13, Linux 6.12.121+deb13-amd64, disposable libvirt overlay with e1000e | 55 standard tests passed. The 3 reboot-only cases passed in their separate phases. The skipped count was not recorded. |
+
+The host runner verified changed boot IDs for both Ethernet and DHCPv6-PD.
+The standard e1000e tests verified 100 Mb/s forced full duplex, autonegotiation
+observation, Wake-on-LAN off and magic-packet flags, permanent and effective
+MAC distinction, administrative activation, property release and failure
+recovery. The virtual link tests also covered a VLAN and bridge whose
+physical parent was disabled and then re-enabled.
 
 Record a new row only from a campaign's own report directory, with the tested
-revision from `reports/metadata.json`. The cases and what each one exercises
+revision from `reports/metadata.json`, and include the number of skipped tests.
+Forced-mode and magic-packet tests skip when the emulated NIC does not report
+the capability, so a passed count alone does not show that they ran. The cases and what each one exercises
 are listed in [network application safety](network-application-safety.md#observed-native-results).
 
 ## Host prerequisites
@@ -86,9 +114,14 @@ sudo systemctl reboot
 ```
 
 Replace `enp1s0` with the actual management device. The preparation script
-refuses non-VMs, non-Debian-13 systems, non-root callers, and omission of the
-explicit acknowledgement. It installs the Python/test/networkd dependencies,
-creates `/etc/systemd/network/10-kavernis-management.network` with DHCP and RA,
+installs the full Debian amd64 kernel and `ethtool` for the e1000e test NIC.
+Set the full kernel as the golden image's default if the cloud image boots a
+cloud kernel without that driver. Verify `modinfo e1000e` on the active kernel
+after reboot.
+
+The preparation script requires a Debian 13 VM, root, and explicit
+acknowledgement. It installs the Python/test/networkd dependencies,
+creates `/etc/systemd/network/10-vm-management.network` with DHCP and RA,
 enables `systemd-networkd` and `systemd-resolved` before disabling active
 NetworkManager and ifupdown services. It saves existing ifupdown definitions
 and persistent networkd files under `/var/lib/kavernis/golden-image-network-backup/`
@@ -110,7 +143,7 @@ cat /var/lib/kavernis/golden-image-network-verify.json
 
 The post-boot service creates the last file only after a reboot-time networkd
 check. Confirm the management interface is selected by
-`/etc/systemd/network/10-kavernis-management.network`, has DHCP/default-route
+`/etc/systemd/network/10-vm-management.network`, has DHCP/default-route
 connectivity and DNS resolution (`getent hosts deb.debian.org`); neither
 NetworkManager nor `networking.service` may be active. Remove any test-specific
 VLAN/bridge devices before taking the qcow2 snapshot. The image contains the
@@ -136,7 +169,8 @@ scripts/run-network-vm-tests.sh \
   --base-image /path/to/debian13-base.qcow2 \
   --ssh-key ./kavernis-vm-test-key \
   --revision HEAD \
-  --output ./test-results
+  --output ./test-results \
+  --reboot-scenarios
 ```
 
 `--revision` is resolved locally with `git rev-parse --verify` before a VM is
@@ -144,6 +178,13 @@ started, then exactly that commit is sent using `git archive`; it does not fetch
 or silently test a remote branch. A local branch name or full commit SHA is also
 accepted. The source archive contains a revision record so guest `metadata.json`
 reports both commit and branch.
+
+`--reboot-scenarios` runs the Ethernet and DHCPv6-PD prepare/verify scenarios
+after a successful standard campaign. The host runner checks the guest
+identity before rebooting and requires the kernel boot ID to change.
+Per-phase logs, JUnit XML and boot IDs are stored in the run directory.
+The Ethernet case verifies the selected persistent policy, effective and
+permanent MAC, and administrative disable after a real reboot.
 
 The runner uses bounded boot, SSH, test, shutdown, artifact-copy, and cleanup
 timeouts. It discovers the guest address through libvirt's DHCP lease data, not
@@ -210,9 +251,12 @@ sudo scripts/test-network-vm.sh \
 
 It requires Debian 13, VM detection, the golden-image sentinel, active
 networkd, a separate cloud-init-recorded management interface/default route,
-no pre-existing fixture links, no existing Kavernis artifacts, and all Python
-dependencies before it creates the marker file. It must not be used to bypass
-the existing test guards.
+and a clean guest without fixture links or Kavernis artifacts. For Ethernet,
+provision two e1000e adapters on separate QEMU user-mode networks. Use
+`52:54:00:4b:56:01` for the connected adapter and `52:54:00:4b:56:02` for the
+disconnected one. The active kernel needs the e1000e driver. The guest needs
+`ethtool` and the Python test dependencies. Rebuild older golden images
+that still use the reserved `10-kavernis-management.network` basename.
 
 ## DHCPv6-PD campaign
 

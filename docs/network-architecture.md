@@ -98,12 +98,82 @@ values. This is an in-process validator for the supported subset, not a full
 systemd parser or a live connectivity test.
 
 Ownership is the exact filename pattern
-`10-kavernis-[a-z][a-z0-9-]*\.(network|netdev)`. The same rule drives apply,
+`10-kavernis-[a-z][a-z0-9-]*\.(network|netdev)` for networkd files and
+`10-kavernis-<device-id>-<24 hex digits>.link` for Ethernet policy. The same rules drive apply,
 recovery and drift inspection. Non-regular owned paths are rejected. Unrelated
 files are neither removed nor treated as desired state. Obsolete owned files
 are removed on apply. Recovery restores the previous artifact bytes with atomic
 per-file replacement and removes newly introduced files. Native files have
 explicit mode `0644`; writes and directory changes are flushed before reload.
+
+Physical Ethernet settings render to `.link` only when explicitly managed.
+The host-specific rendering input consists of the exact udev path and
+permanent hardware MAC of the Ethernet device currently using the desired
+kernel name. Both match conditions are required and type is constrained to
+Ethernet. A mutable MAC is never used for identity. There is no `Name=`
+directive and the stock default naming policies are retained. The kernel name
+still identifies the device in YAML.
+
+The `.network` file of a device with `enabled` or `.link` settings carries the
+same hardware identity: `Path=` and `PermanentMACAddress=` follow `Name=` in
+`[Match]`, and every key must match. `ActivationPolicy=always-down` therefore
+cannot reach another NIC that enumerates under the same kernel name after a
+reboot or a hardware change; that NIC is simply not configured, and
+verification fails. A link that is not Ethernet hardware, such as a veth,
+is matched by name alone. [systemd.network 257](https://www.freedesktop.org/software/systemd/man/257/systemd.network.html)
+
+Replacing a device with different hardware at the same name is detected
+against the identity recorded in the applied `.link` or `.network`. The policy
+is never transferred: while the device still declares `mac_address`, `enabled`
+or `ethernet`, plan and apply refuse with the recorded and observed identities.
+Removing those settings needs no identity, so the old policy is withdrawn and
+the settings can then be declared again, which binds the new hardware under
+`--confirm`. A physical declaration whose NIC no longer exists may be retired
+when nothing is layered on it. A NIC that still exists is never retired.
+
+Configured MACs are validated as a set. Two devices cannot declare the same
+address, and an address held, as permanent or current MAC, by another observed
+Ethernet NIC is refused. A neighbour whose addresses cannot be observed is
+reported as an advisory instead of being assumed unique. The effective MAC of
+the same NIC is never a conflict.
+
+A forced mode names `autonegotiation: false`, `speed` and `duplex` together;
+with autonegotiation off and either one missing, the result would depend on the
+driver's current link state. Speed is limited to the range the kernel can
+express, 10 Mb/s to 2^32-2 Mb/s. Driver-reported modes are checked when
+observable. When they are not, the plan carries an advisory instead of implying
+support, and so does a BASE-T speed of 1 Gb/s or more, which IEEE 802.3 does not
+allow to be forced.
+
+udev selects the first matching `.link` in lexical order. The Kavernis prefix
+precedes the stock `99-default.link`. Any other potentially matching file or
+drop-in causes a preflight conflict, even if it would otherwise be shadowed.
+Rules known to target unrelated paths, permanent addresses or kernel netdev
+kinds can coexist. This is intentionally conservative about rules whose
+disjointness cannot be proven. The filename includes a digest of the complete
+file, so udev's selected filename identifies the policy generation even if
+an earlier generation is still active. A refusal names the foreign file and
+why it may match, for example the unproven `[Match]` keys, quoting that is not
+analysed, drop-ins, or how a modified packaged `99-default.link` differs from
+the Debian 13 default. A superseded generation is deleted before its successor
+is installed, so an interruption can leave a NIC without Kavernis policy,
+which drift reports, but never two competing generations.
+[systemd.link 257](https://www.freedesktop.org/software/systemd/man/257/systemd.link.html)
+
+udev rules are outside this analysis. A rule that rewrites the MAC, the name or
+Ethernet settings cannot be judged by a reliable parser, so the effect is
+observed instead: a selected policy whose properties differ in Linux is
+reported as failed to converge, and a renamed NIC as unavailable. This is the
+trust boundary for administrator-owned udev rules.
+
+`enabled` uses the `.network` artifact, matched to the hardware as above. `false` renders
+`ActivationPolicy=always-down` and `true` renders `up`. Omission uses
+networkd's default `up` at reconfiguration. A deliberate disable preserves
+dependent YAML and rendered L3 policy. Static readiness checks skip addresses
+and routes that depend entirely on the disabled path. Selected networkd
+configuration, topology and the physical administrative state are still
+checked. DHCPv6-PD service and lease observations retain their existing
+status and lifecycle.
 
 ## Dynamic prefix delegation
 
@@ -243,6 +313,36 @@ observed owned artifact hashes with applied hashes. Pending changes take
 precedence over artifact drift. When both match but the current generators
 would produce other artifacts, the category is `reconciliation pending`.
 Failure details are recorded separately in SQLite.
+
+Status also samples rtnetlink through iproute2, systemd-networkd JSON and
+read-only Ethernet queries via `ethtool`, with sysfs fallback for speed and
+duplex. It shows desired values, the applied policy and observed link values
+independently. A driver can reject a setting even after udev selected the
+file, so selection and property verification are separate checks. Runtime
+samples and counters are never stored in history or the applied receipt.
+Counters are cumulative from the kernel's last initialization or reset.
+
+`ethtool` costs one subprocess per NIC, so an inspection queries only the links
+it is asked for: declared devices for status, managed devices for planning, and
+one inspection of the converged state for verification. Verification polling
+reads kernel and networkd data only. Carrier is unknown while an interface is
+administratively down, because the kernel reports `LOWER_UP` only for an
+interface that is up. Unexpected shapes in networkd's JSON, such as drop-ins
+that are not a list, are unknown rather than reinterpreted. An interface name
+that `ethtool` could read as an option is never passed to it, because `ethtool`
+has no `--` separator.
+
+A transaction fails on an Ethernet divergence only for devices it changed.
+Divergence elsewhere is reported as a warning and stays in status, so a route
+change is not blocked by an unrelated hand-edited Wake-on-LAN flag. Unknown
+observations are never convergence. Recovery compares only values observed on
+both sides.
+
+Kavernis does not remember what it once managed. After a release, the live
+value remains. Status reports the effective MAC when it differs from the
+permanent address, the one default that is known, and udev's selection of a
+released file. No default is invented for speed, duplex, autonegotiation or
+Wake-on-LAN.
 
 ## Operational limits
 

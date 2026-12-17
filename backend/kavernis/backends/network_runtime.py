@@ -8,14 +8,19 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import Callable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, field, replace
 from ipaddress import ip_address, ip_interface, ip_network
 from math import isfinite
 from pathlib import Path
 from typing import Any, Protocol
 
-from kavernis.models.device import BridgeSettings, VLANSettings
+from kavernis.backends.ethernet import (
+    EthernetObservation,
+    ethernet_mac,
+    observe_ethernet,
+)
+from kavernis.models.device import BridgeSettings, PhysicalSettings, VLANSettings
 from kavernis.models.interface import IPv4AddressMode, IPv6AddressMode
 from kavernis.models.network import NetworkModel
 
@@ -24,6 +29,18 @@ DEFAULT_VERIFICATION_TIMEOUT = 15.0
 
 class RuntimeVerificationError(RuntimeError):
     """Runtime inspection failed or required static properties did not converge."""
+
+
+@dataclass(frozen=True)
+class LinkStatistics:
+    rx_bytes: int | None = None
+    tx_bytes: int | None = None
+    rx_packets: int | None = None
+    tx_packets: int | None = None
+    rx_errors: int | None = None
+    tx_errors: int | None = None
+    rx_dropped: int | None = None
+    tx_dropped: int | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +64,18 @@ class RuntimeLink:
     mtu: int | None = None
     min_mtu: int | None = None
     max_mtu: int | None = None
+    admin_up: bool | None = None
+    kernel_operstate: str | None = None
+    networkd_operstate: str | None = None
+    mac_address: str | None = None
+    driver: str | None = None
+    path: str | None = None
+    ethernet_device: bool = False
+    link_file: str | None = None
+    # None: networkd reported a value this parser does not understand.
+    link_dropins: tuple[str, ...] | None = ()
+    ethernet: EthernetObservation = EthernetObservation()
+    statistics: LinkStatistics = LinkStatistics()
 
 
 @dataclass(frozen=True)
@@ -96,16 +125,26 @@ class NetworkRuntimeSnapshot:
 
 
 class NetworkRuntimeInspector(Protocol):
-    def inspect(self, timeout: float) -> NetworkRuntimeSnapshot:
-        """Return observations within the supplied total command budget."""
+    def inspect(
+        self, timeout: float, ethernet: Collection[str] = ()
+    ) -> NetworkRuntimeSnapshot:
+        """Return observations within the supplied total command budget.
+
+        Querying a NIC's driver with ethtool costs one subprocess per device, so
+        it is limited to the named links. Other links keep their kernel and
+        networkd observations with unknown Ethernet details.
+        """
         ...
 
 
 class LinuxNetworkRuntimeInspector:
     """Use iproute2 JSON and networkd's JSON status (systemd 257 baseline)."""
 
-    def inspect(self, timeout: float) -> NetworkRuntimeSnapshot:
+    def inspect(
+        self, timeout: float, ethernet: Collection[str] = ()
+    ) -> NetworkRuntimeSnapshot:
         deadline = time.monotonic() + timeout
+        queried = frozenset(ethernet)
 
         def query(arguments: list[str]) -> Any:
             remaining = deadline - time.monotonic()
@@ -121,12 +160,32 @@ class LinuxNetworkRuntimeInspector:
             return json.loads(result.stdout)
 
         try:
-            links = query(["ip", "-j", "-d", "link", "show"])
+            links = query(["ip", "-j", "-d", "-s", "link", "show"])
             addresses = query(["ip", "-j", "address", "show"])
             routes4 = query(["ip", "-j", "-4", "route", "show", "table", "main"])
             routes6 = query(["ip", "-j", "-6", "route", "show", "table", "main"])
             status = query(["networkctl", "--json=short", "status", "--all"])
-            return parse_snapshot(links, addresses, routes4, routes6, status)
+            snapshot = parse_snapshot(links, addresses, routes4, routes6, status)
+            observed = []
+            for link in snapshot.links:
+                remaining = deadline - time.monotonic()
+                if (
+                    link.name in queried
+                    and link.ethernet_device
+                    and link.ifindex is not None
+                    and remaining > 0.05
+                ):
+                    link = replace(
+                        link,
+                        ethernet=observe_ethernet(
+                            link.name,
+                            link.ifindex,
+                            link.ethernet.permanent_mac,
+                            min(remaining, 1.0),
+                        ),
+                    )
+                observed.append(link)
+            return replace(snapshot, links=tuple(observed))
         except (
             OSError,
             subprocess.SubprocessError,
@@ -138,6 +197,26 @@ class LinuxNetworkRuntimeInspector:
             raise RuntimeVerificationError(
                 f"cannot inspect Linux/networkd runtime: {error}"
             ) from error
+
+
+def _carrier(flags: Any) -> bool | None:
+    """The kernel reports LOWER_UP only for administratively UP interfaces."""
+    if not isinstance(flags, list) or "UP" not in flags:
+        return None
+    return "LOWER_UP" in flags
+
+
+def _text(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _texts(value: Any) -> tuple[str, ...] | None:
+    """An absent key means no entries; any other shape is not understood."""
+    if value is None:
+        return ()
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return tuple(value)
+    return None
 
 
 def parse_snapshot(
@@ -175,6 +254,11 @@ def parse_snapshot(
         info = item.get("linkinfo", {})
         data = info.get("info_data", {})
         network = statuses.get(item["ifindex"], {})
+        if network.get("Name", item["ifname"]) != item["ifname"]:
+            network = {}
+        flags = item.get("flags")
+        counters = item.get("stats64", item.get("stats", {}))
+        rx, tx = counters.get("rx", {}), counters.get("tx", {})
         observed.append(
             RuntimeLink(
                 name=item["ifname"],
@@ -186,7 +270,7 @@ def parse_snapshot(
                 master=item.get("master"),
                 stp=bool(data["stp_state"]) if "stp_state" in data else None,
                 addresses=assigned.get(item["ifindex"], frozenset()),
-                carrier="LOWER_UP" in item["flags"] if "flags" in item else None,
+                carrier=_carrier(flags),
                 bridge_forward_delay=data["forward_delay"] / os.sysconf("SC_CLK_TCK")
                 if info.get("info_kind") == "bridge" and "forward_delay" in data
                 else None,
@@ -202,6 +286,35 @@ def parse_snapshot(
                 mtu=item.get("mtu"),
                 min_mtu=item.get("min_mtu"),
                 max_mtu=item.get("max_mtu"),
+                admin_up="UP" in flags if flags is not None else None,
+                kernel_operstate=item.get("operstate"),
+                networkd_operstate=network.get("OperationalState"),
+                mac_address=ethernet_mac(item.get("address")),
+                driver=network.get("Driver"),
+                path=network.get("Path"),
+                ethernet_device=(
+                    item.get("link_type") == "ether"
+                    and info.get("info_kind") is None
+                    and network.get("Type") == "ether"
+                ),
+                link_file=_text(network.get("LinkFile")),
+                link_dropins=_texts(network.get("LinkFileDropins")),
+                ethernet=EthernetObservation(
+                    permanent_mac=(
+                        ethernet_mac(item.get("permaddr"))
+                        or ethernet_mac(network.get("PermanentHardwareAddress"))
+                    )
+                ),
+                statistics=LinkStatistics(
+                    rx.get("bytes"),
+                    tx.get("bytes"),
+                    rx.get("packets"),
+                    tx.get("packets"),
+                    rx.get("errors"),
+                    tx.get("errors"),
+                    rx.get("dropped"),
+                    tx.get("dropped"),
+                ),
             )
         )
     routes = frozenset(
@@ -403,6 +516,34 @@ def convergence_issues(
 ) -> list[str]:
     issues = topology_issues(model, snapshot)
     links = {link.name: link for link in snapshot.links}
+    old_settings = (
+        {device.id: device.settings for device in previous.devices} if previous else {}
+    )
+    intentionally_unavailable = {
+        device.id
+        for device in model.devices
+        if isinstance(device.settings, PhysicalSettings)
+        and device.settings.enabled is False
+    }
+    intentionally_unavailable.update(
+        device.id
+        for device in model.devices
+        if isinstance(device.settings, VLANSettings)
+        and device.settings.parent in intentionally_unavailable
+    )
+    intentionally_unavailable.update(
+        device.id
+        for device in model.devices
+        if isinstance(device.settings, BridgeSettings)
+        and all(
+            member in intentionally_unavailable for member in device.settings.members
+        )
+    )
+    unavailable_names = {
+        device.name
+        for device in model.devices
+        if device.id in intentionally_unavailable
+    }
     dynamic = {
         i.device
         for i in model.interfaces
@@ -418,6 +559,29 @@ def convergence_issues(
         link = links.get(device.name)
         if link is None:
             continue
+        before = old_settings.get(device.id)
+        # Administrative state is verified where this transaction changes it.
+        # A hand-edited state elsewhere stays visible in status instead of
+        # blocking an unrelated change.
+        if (
+            isinstance(device.settings, PhysicalSettings)
+            and (
+                device.settings.enabled is not None
+                or isinstance(before, PhysicalSettings)
+                and before.enabled is False
+            )
+            and (
+                not isinstance(before, PhysicalSettings)
+                or before.enabled != device.settings.enabled
+            )
+        ):
+            expected_up = device.settings.enabled is not False
+            if link.admin_up is not expected_up:
+                expected_label = "UP" if expected_up else "DOWN"
+                issues.append(
+                    f"device {device.name}: expected administrative {expected_label}, "
+                    f"observed {link.admin_up}"
+                )
         if device.mtu is not None and link.mtu != device.mtu:
             observed = link.mtu if link.mtu is not None else "unknown"
             issues.append(
@@ -433,9 +597,9 @@ def convergence_issues(
             issues.append(
                 f"device {device.name}: unverified networkd drop-ins {link.dropins}"
             )
-        accepted = (
-            {"configured", "configuring"} if device.id in dynamic else {"configured"}
-        )
+        accepted = {"configured"}
+        if device.id in dynamic or device.id in intentionally_unavailable:
+            accepted.add("configuring")
         if link.setup_state not in accepted:
             detail = f"device {device.name}: networkd setup {link.setup_state}"
             if isinstance(device.settings, BridgeSettings) and device.settings.stp:
@@ -455,6 +619,8 @@ def convergence_issues(
                 )
             issues.append(detail)
     for name, address in sorted(static_addresses(model)):
+        if name in unavailable_names:
+            continue
         if name not in links or address not in links[name].addresses:
             issues.append(f"device {name}: missing static address {address}")
         elif (
@@ -466,7 +632,8 @@ def convergence_issues(
                 "networkd provenance/readiness (stale dynamic or pending configuration)"
             )
     for route in sorted(static_routes(model) - snapshot.routes, key=repr):
-        issues.append(f"missing static route {route}")
+        if route.device not in unavailable_names:
+            issues.append(f"missing static route {route}")
     if previous is not None:
         desired_names = {device.name for device in model.devices}
         for device in previous.devices:
@@ -581,7 +748,7 @@ def verify_runtime(
     interval: float = 0.1,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
-) -> None:
+) -> NetworkRuntimeSnapshot:
     """Verify activation/static intent, never DHCP/SLAAC acquisition or reachability."""
     budget = DEFAULT_VERIFICATION_TIMEOUT if timeout is None else timeout
     if not all(isfinite(value) and value > 0 for value in (budget, interval)):
@@ -595,7 +762,7 @@ def verify_runtime(
         snapshot = inspector.inspect(remaining)
         issues = convergence_issues(model, snapshot, directory, previous)
         if not issues and clock() <= deadline:
-            return
+            return snapshot
         if timeout is None and issues and clock() < deadline:
             deadline = max(deadline, base_deadline + _stp_wait(model, snapshot))
         if reconfigure is not None:

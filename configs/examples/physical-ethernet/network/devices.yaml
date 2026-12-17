@@ -1,0 +1,26 @@
+version: 2
+devices:
+  - id: wan-nic
+    type: physical
+    name: enp1s0f1
+    mtu: 1500
+    mac_address: "02:11:22:33:44:55"
+    enabled: true
+    ethernet:
+      autonegotiation: true
+      wake_on_lan: false
+  # Example only. Select a mode supported by the actual NIC, PHY and peer.
+  - id: lan-nic
+    type: physical
+    name: enp1s0f0
+    enabled: true
+    ethernet:
+      autonegotiation: false
+      speed: 1000
+      duplex: full
+  - id: users-vlan
+    type: vlan
+    name: vlan10
+    vlan:
+      parent: lan-nic
+      tag: 10

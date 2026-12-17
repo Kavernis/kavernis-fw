@@ -14,7 +14,7 @@ second VLAN with the same parent and ID.
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -246,7 +246,9 @@ class FakeHostRuntime:
     def __init__(self, host: FakeNetworkHost) -> None:
         self.host = host
 
-    def inspect(self, timeout: float) -> NetworkRuntimeSnapshot:
+    def inspect(
+        self, timeout: float, ethernet: Collection[str] = ()
+    ) -> NetworkRuntimeSnapshot:
         links = []
         for link in self.host.links.values():
             info = link.get("linkinfo", {})

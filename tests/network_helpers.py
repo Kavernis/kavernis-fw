@@ -90,7 +90,7 @@ class PhysicalRuntime:
     def __init__(self, directory):
         self.directory = directory
 
-    def inspect(self, timeout):
+    def inspect(self, timeout, ethernet=()):
         from kavernis.backends.network_runtime import (
             NetworkRuntimeSnapshot,
             RuntimeLink,

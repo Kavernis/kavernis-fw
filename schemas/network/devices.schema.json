@@ -70,6 +70,72 @@
       "title": "BridgeDeviceConfig",
       "type": "object"
     },
+    "EthernetConfig": {
+      "additionalProperties": false,
+      "description": "A forced mode is fully specified; with autonegotiation the link decides.",
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "speed"
+            ]
+          },
+          {
+            "required": [
+              "duplex"
+            ]
+          },
+          {
+            "properties": {
+              "autonegotiation": {
+                "const": false
+              }
+            },
+            "required": [
+              "autonegotiation"
+            ]
+          }
+        ]
+      },
+      "properties": {
+        "autonegotiation": {
+          "title": "Autonegotiation",
+          "type": "boolean"
+        },
+        "speed": {
+          "maximum": 4294967294,
+          "minimum": 10,
+          "title": "Speed",
+          "type": "integer"
+        },
+        "duplex": {
+          "enum": [
+            "half",
+            "full"
+          ],
+          "title": "Duplex",
+          "type": "string"
+        },
+        "wake_on_lan": {
+          "title": "Wake On Lan",
+          "type": "boolean"
+        }
+      },
+      "then": {
+        "properties": {
+          "autonegotiation": {
+            "const": false
+          }
+        },
+        "required": [
+          "autonegotiation",
+          "speed",
+          "duplex"
+        ]
+      },
+      "title": "EthernetConfig",
+      "type": "object"
+    },
     "PhysicalDeviceConfig": {
       "additionalProperties": false,
       "properties": {
@@ -100,6 +166,22 @@
           "pattern": "^[A-Za-z0-9_.:][A-Za-z0-9_.:-]*$",
           "title": "Name",
           "type": "string"
+        },
+        "mac_address": {
+          "not": {
+            "const": "00:00:00:00:00:00"
+          },
+          "pattern": "^[0-9A-Fa-f][02468AaCcEe](?::[0-9A-Fa-f]{2}){5}$",
+          "title": "Mac Address",
+          "type": "string"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "ethernet": {
+          "$ref": "#/$defs/EthernetConfig",
+          "title": "Ethernet"
         }
       },
       "required": [
