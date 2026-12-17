@@ -18,12 +18,13 @@ their steps (`core/network_activation.py`); neither backend knows the other.
 ```text
 prepare   read-only: packages, forwarding, competing services, unit syntax,
           ownership and permissions of every owned file   → nothing changed yet
-quiesce   stop reconciler, radvd, dhcpcd (a change only; an unchanged, running
-          service is left alone)
+quiesce   pause producers when their artifacts or topology change. Keep a
+          compatible radvd running for reload across nonstructural changes.
+          Offer final static withdrawal before retiring the last RA policy.
 networkd  install, reload, bounded verification of the static runtime
 withdraw  only for a configuration being removed: its addresses and runtime
           state, through the installed script, once networkd is verified
-install   service artifacts, then start them (after networkd was verified)
+install   service artifacts, then start or reload and verify required services
 record    one SQLite transaction: revision, hashes and the exact bytes
 cleanup   lease directories no applied configuration refers to (best effort)
 ```
@@ -45,6 +46,14 @@ from a first apply, which has nothing to go back to, withdraws whatever the
 failed attempt installed. `plan` and `apply` require `--confirm` for any change of the service
 artifacts, and both state that delegated prefixes can make LAN devices reachable
 from external networks.
+
+Static RA changes are covered by the same acknowledgement and rollback rules.
+The radvd configuration is checked with the native parser before service
+activation. An active link with its required static properties can be verified
+locally, with radvd active and the validated configuration supplied. Client
+state and wire receipt require an observation on the LAN. If application fails
+after a withdrawal or reload, restored configuration can only influence future
+advertisements. See [IPv6 Router Advertisements](ipv6-router-advertisements.md).
 
 Recovery reinstalls the bytes captured from the host before mutation. It does
 not regenerate them, so a Kavernis update between two operations cannot change

@@ -26,6 +26,7 @@ class NetworkNotice(StrEnum):
     """Advice about the target configuration. It never blocks an apply."""
 
     DELEGATED_PREFIX_EXPOSURE = "delegated-prefix-exposure"
+    ROUTER_ADVERTISEMENT_EXPOSURE = "router-advertisement-exposure"
 
 
 @dataclass(frozen=True)

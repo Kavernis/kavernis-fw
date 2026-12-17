@@ -349,6 +349,17 @@ Kavernis does not configure one yet. See the [DHCPv6-PD guide](docs/dhcpv6-prefi
 for package and forwarding requirements, the services it refuses to share a WAN
 with, complete single-`/64` and multi-VLAN examples, status and recovery.
 
+## Independent IPv6 Router Advertisements
+
+A static IPv6 LAN can provide SLAAC with `ipv6.router_advertisements: true`
+and a configured `/64` address. Debian's `radvd` package is the only additional
+daemon required for static RA. The shorthand advertises the on-link prefix
+with a router lifetime of zero. Use the typed policy for routing, prefix
+flags and lifetimes, or RDNSS/DNSSL. A delegated LAN can also advertise its own
+static ULA through the same radvd instance. See the
+[IPv6 Router Advertisements guide](docs/ipv6-router-advertisements.md).
+
+
 ## Development and scope
 
 ```bash

@@ -12,6 +12,7 @@ from kavernis.config.network import (
     RoutingConfig,
     VLANDeviceConfig,
 )
+from kavernis.config.router_advertisement import RouterAdvertisementConfig
 from kavernis.config.routes import RouteConfig
 from kavernis.models.device import (
     BridgeSettings,
@@ -62,7 +63,9 @@ def resolve_addressing(
             IPv6AddressMode(ipv6.mode.value),
             ipv6.addresses,
             _resolve_delegation(ipv6, interface_id) if ipv6.delegations else None,
-            ipv6.router_advertisements,
+            ipv6.router_advertisements.resolve()
+            if isinstance(ipv6.router_advertisements, RouterAdvertisementConfig)
+            else ipv6.router_advertisements,
         ),
     )
 

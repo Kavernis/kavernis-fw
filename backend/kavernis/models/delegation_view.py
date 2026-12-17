@@ -75,7 +75,7 @@ def resolve_delegation(model: NetworkModel) -> ResolvedDelegation | None:
                         subnet.sla_id,
                         subnet.prefix_length,
                         subnet.suffix,
-                        target.addressing.ipv6.router_advertisements,
+                        target.addressing.ipv6.ra.enabled,
                     )
                 )
             associations.append(

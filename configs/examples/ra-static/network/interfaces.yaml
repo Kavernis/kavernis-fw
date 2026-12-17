@@ -1,0 +1,34 @@
+version: 2
+
+interfaces:
+  - id: users
+    name: Users
+    device: users-vlan
+    ipv6:
+      mode: static
+      addresses: [2001:db8:10::1/64]  # Substitute your routed global prefix.
+      router_advertisements: true
+
+  - id: lab
+    name: Isolated lab
+    device: lab-vlan
+    ipv6:
+      mode: static
+      addresses: [fd12:3456:789a:20::1/64]
+      router_advertisements:
+        router_lifetime: 0
+
+  - id: iot
+    name: IoT
+    device: iot-vlan
+    ipv6:
+      mode: static
+      addresses: [fd12:3456:789a:30::1/64]
+      router_advertisements:
+        prefixes:
+          - prefix: fd12:3456:789a:30::/64
+            preferred_lifetime: 3600
+            valid_lifetime: 7200
+        dns:
+          servers: [fd12:3456:789a:30::53]  # Supply an existing resolver.
+          search_domains: [iot.example]

@@ -17,26 +17,34 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.resources import files
-from ipaddress import IPv6Interface
+from ipaddress import IPv6Address, IPv6Interface
 from pathlib import Path
 from typing import Any
 
 from kavernis.backends import pd_runtime
 from kavernis.backends.pd_runtime import (
+    Advertisement,
     Allocation,
     Association,
     Policy,
     State,
+    StaticPrefix,
     Subnet,
 )
 from kavernis.models.delegation_view import ResolvedDelegation, resolve_delegation
+from kavernis.models.interface import IPv6AddressMode
 from kavernis.models.network import NetworkModel
 from kavernis.models.prefix_delegation import (
     AssociationStatus,
     DelegationStatus,
     DuidType,
+)
+from kavernis.models.router_advertisement import (
+    AdvertisementDNS,
+    PrefixAdvertisementStatus,
+    RouterAdvertisementStatus,
 )
 from kavernis.rendering import render_template
 from kavernis.state.models import ArtifactDrift, ArtifactDriftKind
@@ -109,12 +117,72 @@ def policy_for(delegation: ResolvedDelegation) -> Policy:
 
 def generate(model: NetworkModel) -> dict[str, str]:
     delegation = resolve_delegation(model)
-    return render(policy_for(delegation)) if delegation is not None else {}
+    devices = {device.id: device.name for device in model.devices}
+    advertisements = []
+    static_networks = set()
+    for interface in model.interfaces:
+        ipv6 = interface.addressing.ipv6
+        if not ipv6.ra.enabled:
+            continue
+        delegated = ipv6.mode is IPv6AddressMode.DELEGATED
+        prefixes = ipv6.ra.static_prefixes(ipv6.addresses, delegated=delegated)
+        if (
+            delegated
+            and not prefixes
+            and ipv6.ra.router_lifetime is None
+            and not (ipv6.ra.dns.servers or ipv6.ra.dns.search_domains)
+        ):
+            continue  # Preserve the shorthand PD-only policy.
+        advertisements.append(
+            Advertisement(
+                interface.id,
+                devices[interface.device],
+                tuple(
+                    StaticPrefix(
+                        str(item.prefix),
+                        item.on_link,
+                        item.autonomous,
+                        item.preferred_lifetime,
+                        item.valid_lifetime,
+                    )
+                    for item in prefixes
+                ),
+                ipv6.ra.router_lifetime,
+                tuple(map(str, ipv6.ra.dns.servers)),
+                ipv6.ra.dns.search_domains,
+                tuple(sorted(map(str, ipv6.addresses))),
+            )
+        )
+    if delegation is not None:
+        static_networks = {
+            str(address.network)
+            for interface in model.interfaces
+            if interface.addressing.ipv6.mode is IPv6AddressMode.DELEGATED
+            or advertisements
+            for address in interface.addressing.ipv6.addresses
+        }
+        policy = policy_for(delegation)
+    elif advertisements:
+        policy = Policy(None, None, None, None, True, None, (), ())
+    else:
+        return {}
+    return render(
+        replace(
+            policy,
+            advertisements=tuple(advertisements),
+            static_networks=tuple(sorted(static_networks)),
+        )
+    )
 
 
 def render(policy: Policy) -> dict[str, str]:
     artifacts = {
-        CONFIG: render_template(
+        POLICY: policy.to_json(),
+        EVENT: _event_source(),
+        RECONCILER_UNIT: render_template("network/dhcpv6-pd-reconciler.service.j2", {}),
+    }
+    if policy.device is not None:
+        artifacts[CONFIG] = render_template(
             "network/dhcpcd.conf.j2",
             {
                 "wan": policy.device,
@@ -123,13 +191,11 @@ def render(policy: Policy) -> dict[str, str]:
                     {"iaid": ia.iaid, "hint": ia.hint} for ia in policy.associations
                 ],
             },
-        ),
-        POLICY: policy.to_json(),
-        EVENT: _event_source(),
-        UNIT: render_template("network/dhcpv6-pd.service.j2", {"scope": policy.scope}),
-        RECONCILER_UNIT: render_template("network/dhcpv6-pd-reconciler.service.j2", {}),
-    }
-    if policy.ra:
+        )
+        artifacts[UNIT] = render_template(
+            "network/dhcpv6-pd.service.j2", {"scope": policy.scope}
+        )
+    if policy.ra_devices:
         artifacts[RA_UNIT] = render_template("network/dhcpv6-pd-ra.service.j2", {})
     return artifacts
 
@@ -153,7 +219,11 @@ def validate(artifacts: Mapping[str, str]) -> None:
 
 def reviewable(artifacts: Mapping[str, str]) -> dict[str, str]:
     """The configuration and unit files an operator reviews; not the hook code."""
-    return {key: text for key, text in artifacts.items() if key not in (EVENT, POLICY)}
+    return {
+        key: text
+        for key, text in artifacts.items()
+        if key != EVENT and (key != POLICY or bool(policy_of(artifacts).advertisements))
+    }
 
 
 def policy_of(artifacts: Mapping[str, str | bytes]) -> Policy:
@@ -316,17 +386,27 @@ class PrefixDelegationBackend:
         if not desired:
             return
         policy = policy_of(desired)
-        try:
-            self.host.wan(policy.device)
-        except (OSError, ValueError) as error:
-            raise PrefixDelegationError(
-                f"cannot verify wired DHCPv6-PD WAN: {error}"
-            ) from error
-        if self.host.forwarding.read_text().strip() != "1":
-            raise PrefixDelegationError(
-                "DHCPv6-PD requires net.ipv6.conf.all.forwarding=1"
+        programs = []
+        if policy.device is not None:
+            try:
+                self.host.wan(policy.device)
+            except (OSError, ValueError) as error:
+                raise PrefixDelegationError(
+                    f"cannot verify wired DHCPv6-PD WAN: {error}"
+                ) from error
+            programs.append("/usr/sbin/dhcpcd")
+        routes = any(
+            item.router_lifetime not in (None, 0) for item in policy.advertisements
+        )
+        if (
+            policy.device is not None or routes
+        ) and self.host.forwarding.read_text().strip() != "1":
+            feature = (
+                "DHCPv6-PD" if policy.device is not None else "IPv6 default-router RA"
             )
-        programs = ["/usr/sbin/dhcpcd"]
+            raise PrefixDelegationError(
+                f"{feature} requires net.ipv6.conf.all.forwarding=1"
+            )
         if RA_UNIT in desired:
             programs.append("/usr/sbin/radvd")
             if not self.host.user_exists("radvd"):
@@ -335,8 +415,10 @@ class PrefixDelegationBackend:
                 )
         for program in programs:
             if not self.host.executable(program):
-                raise PrefixDelegationError(f"DHCPv6-PD requires {program}")
-        conflicts = self.competing_services(radvd=RA_UNIT in desired)
+                raise PrefixDelegationError(f"IPv6 network services require {program}")
+        conflicts = self.competing_services(
+            radvd=RA_UNIT in desired, dhcpcd=UNIT in desired
+        )
         if conflicts:
             raise PrefixDelegationError(
                 "another DHCPv6 client or RA daemon would compete with the "
@@ -347,10 +429,49 @@ class PrefixDelegationBackend:
                 "<unit>`) and stop any manually started daemon, then apply again."
             )
         self.verify_units(desired, installed)
+        if policy.advertisements:
+            self.verify_ra_config(policy)
 
-    def competing_services(self, *, radvd: bool) -> list[str]:
+    def verify_ra_config(self, policy: Policy) -> None:
+        """Check static options with the native parser before mutating the host."""
+        effective = pd_runtime.EffectiveRA(
+            tuple(
+                pd_runtime.StaticAnnouncement(item.device, prefix, 0)
+                for item in policy.advertisements
+                for prefix in item.prefixes
+            ),
+            tuple(
+                (
+                    item.device,
+                    item.router_lifetime
+                    if isinstance(item.router_lifetime, int)
+                    else 0,
+                )
+                for item in policy.advertisements
+            ),
+            frozenset(item.device for item in policy.advertisements),
+            (),
+        )
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as candidate:
+            candidate.write(
+                pd_runtime.render_radvd(policy, [], [], False, 0, effective)
+            )
+            candidate.flush()
+            try:
+                pd_runtime.command(
+                    "/usr/sbin/radvd", "--configtest", "-C", candidate.name
+                )
+            except subprocess.CalledProcessError as error:
+                raise PrefixDelegationError(
+                    f"radvd rejected the candidate: {error.stderr.strip()}"
+                ) from error
+
+    def competing_services(self, *, radvd: bool, dhcpcd: bool = True) -> list[str]:
         """Competing units, whether running now or enabled for the next boot."""
-        patterns = [*COMPETING_UNITS, *([RADVD_UNIT] if radvd else [])]
+        patterns = [
+            *(COMPETING_UNITS if dhcpcd else ()),
+            *([RADVD_UNIT] if radvd else []),
+        ]
         problems = []
         loaded = self._query(
             "list-units", "--all", "--no-legend", "--plain", "--no-pager", *patterns
@@ -367,7 +488,7 @@ class PrefixDelegationBackend:
                 problems.append(f"{fields[0]} is {fields[1]} and would start at boot")
         problems.extend(
             f"{name} process {pid} is running outside the dedicated units"
-            for name, pid in self.foreign_processes(radvd=radvd)
+            for name, pid in self.foreign_processes(radvd=radvd, dhcpcd=dhcpcd)
         )
         return sorted(set(problems))
 
@@ -380,14 +501,16 @@ class PrefixDelegationBackend:
             ) from error
         return [line for line in result.stdout.splitlines() if line.strip()]
 
-    def foreign_processes(self, *, radvd: bool) -> list[tuple[str, int]]:
+    def foreign_processes(
+        self, *, radvd: bool, dhcpcd: bool = True
+    ) -> list[tuple[str, int]]:
         """dhcpcd or radvd processes that systemd does not run for Kavernis.
 
         A process in another network namespace (a container, a test fixture)
         cannot compete on our interfaces and is ignored. If its namespace cannot
         be read it is assumed to be ours to avoid a false negative.
         """
-        ours = (SERVICE, RECONCILER_SERVICE, RA_SERVICE)
+        owners = {"dhcpcd": SERVICE, "radvd": RA_SERVICE}
         found = []
         mine = self._namespace(self.host.proc / "self")
         for entry in sorted(self.host.proc.iterdir()):
@@ -399,12 +522,15 @@ class PrefixDelegationBackend:
             except OSError:
                 continue
             only_with_ra = COMPETING_PROCESSES.get(name)
-            if only_with_ra is None or (only_with_ra and not radvd):
+            if only_with_ra is None or (not radvd if only_with_ra else not dhcpcd):
                 continue
             theirs = self._namespace(entry)
             if mine is not None and theirs is not None and theirs != mine:
                 continue
-            if not any(unit in cgroup for unit in ours):
+            cgroup_units = {
+                part for line in cgroup.splitlines() for part in line.split("/")
+            }
+            if owners[name] not in cgroup_units:
                 found.append((name, int(entry.name)))
         return found
 
@@ -453,19 +579,64 @@ class PrefixDelegationBackend:
 
     # -- transaction steps ---------------------------------------------------
 
-    def quiesce(self, installed: Mapping[str, bytes]) -> None:
-        """Stop the installed services.
-
-        A stop retires nothing: delegated addresses and radvd's countdown outlive
-        it. Withdrawing them is ``withdraw``, for a configuration removed for good.
-        """
+    def quiesce(
+        self,
+        installed: Mapping[str, bytes],
+        desired: Mapping[str, bytes] | None = None,
+        *,
+        structural: bool = False,
+    ) -> None:
+        """Freeze the producers while links and service artifacts change."""
+        keep_ra = (
+            not structural
+            and desired is not None
+            and RA_UNIT in installed
+            and installed[RA_UNIT] == desired.get(RA_UNIT)
+            and installed.get(EVENT) == desired.get(EVENT)
+        )
         for key in STOP_ORDER:
-            if key in installed:
-                name = self.path(key).name
-                unit = self.systemd.run("is-active", name, check=False)
-                if unit.stdout.strip() not in ("inactive", "failed", "unknown"):
-                    self.check_unit(key, present=True)
-                    self.systemd.run("stop", name)
+            if key not in installed or (key == RA_UNIT and keep_ra):
+                continue
+            if (
+                key == RA_UNIT
+                and desired is not None
+                and RA_UNIT not in desired
+                and POLICY in installed
+                and policy_of(installed).advertisements
+                and self._active(RA_UNIT)
+            ):
+                self._event("withdraw-ra")
+            self._stop(key)
+
+    def _active(self, key: str) -> bool:
+        return (
+            self.systemd.run(
+                "is-active", self.path(key).name, check=False
+            ).stdout.strip()
+            == "active"
+        )
+
+    def _stop(self, key: str) -> None:
+        name = self.path(key).name
+        unit = self.systemd.run("is-active", name, check=False)
+        if unit.stdout.strip() not in ("inactive", "failed", "unknown"):
+            self.check_unit(key, present=True)
+            self.systemd.run("stop", name)
+
+    def _event(self, action: str) -> None:
+        try:
+            subprocess.run(
+                ["/usr/bin/python3", "-I", str(self.path(EVENT)), action],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+            )
+        except subprocess.CalledProcessError as error:
+            label = "withdraw delegated addresses" if action == "retire" else action
+            raise PrefixDelegationError(
+                f"cannot {label}: {error.stderr.strip()}"
+            ) from error
 
     def withdraw(self, installed: Mapping[str, bytes]) -> None:
         """Remove the addresses and runtime state the stopped services installed.
@@ -474,23 +645,13 @@ class PrefixDelegationBackend:
         """
         if EVENT not in installed:
             return
-        try:
-            subprocess.run(
-                ["/usr/bin/python3", "-I", str(self.path(EVENT)), "retire"],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-            )
-        except subprocess.CalledProcessError as error:
-            raise PrefixDelegationError(
-                f"cannot withdraw delegated addresses: {error.stderr.strip()}"
-            ) from error
+        self._event("retire")
 
     def install(self, artifacts: Mapping[str, bytes]) -> None:
         existing = self.installed()
-        if UNIT in existing and UNIT not in artifacts:
-            self.systemd.run("--no-reload", "disable", SERVICE)
+        for key in (UNIT, RECONCILER_UNIT):
+            if key in existing and key not in artifacts:
+                self.systemd.run("--no-reload", "disable", self.path(key).name)
         for key, contents in artifacts.items():
             path = self.path(key)
             mode = 0o755 if key == EVENT else 0o644
@@ -540,25 +701,31 @@ class PrefixDelegationBackend:
         self._require_trusted(directory, metadata)
 
     def activate(self, artifacts: Mapping[str, bytes]) -> None:
-        if UNIT not in artifacts:
-            return
         for key in SYSTEM_UNITS:
             if key in artifacts:
                 self.check_unit(key, present=True)
-        self.systemd.run("--no-reload", "enable", SERVICE)
-        self.systemd.run("start", SERVICE)
-        cutoff = time.monotonic() + min(self.timeout, 5)
-        while time.monotonic() < cutoff:
-            if self.client_ready() and (
-                self.systemd.run("is-active", SERVICE, check=False).stdout.strip()
-                == "active"
-            ):
-                self.systemd.run("start", RECONCILER_SERVICE)
-                if RA_UNIT in artifacts:
-                    self.systemd.run("start", RA_SERVICE)
-                return
-            time.sleep(0.1)
-        raise PrefixDelegationError("dhcpcd did not start its dedicated DHCPv6 client")
+        if UNIT in artifacts:
+            self.systemd.run("--no-reload", "enable", SERVICE)
+            self.systemd.run("start", SERVICE)
+            cutoff = time.monotonic() + min(self.timeout, 5)
+            while not (self.client_ready() and self._active(UNIT)):
+                if time.monotonic() >= cutoff:
+                    raise PrefixDelegationError(
+                        "dhcpcd did not start its dedicated DHCPv6 client"
+                    )
+                time.sleep(0.1)
+        if RECONCILER_UNIT in artifacts:
+            if UNIT not in artifacts:
+                self.systemd.run("--no-reload", "enable", RECONCILER_SERVICE)
+            self.systemd.run("start", RECONCILER_SERVICE)
+        if RA_UNIT in artifacts:
+            self.systemd.run("start", RA_SERVICE)
+            if POLICY in artifacts and policy_of(artifacts).advertisements:
+                self._event("verify-ra")
+                if not self._active(RECONCILER_UNIT) or not self._active(RA_UNIT):
+                    raise PrefixDelegationError(
+                        "radvd and its reconciler must stay active during application"
+                    )
 
     def client_ready(self) -> bool:
         # A preserved socket path alone can survive a daemon crash.
@@ -671,7 +838,15 @@ class PrefixDelegationBackend:
                 f"applied policy unreadable ({error})",
                 "unknown",
             )
-        return observe_policy(policy, self)
+        return observe_policy(policy, self) if policy.device is not None else None
+
+    def observe_ra(
+        self, applied: Mapping[str, bytes]
+    ) -> tuple[RouterAdvertisementStatus, ...]:
+        if RA_UNIT not in applied:
+            return ()
+        policy = policy_of(applied)
+        return observe_advertisements(policy, self)
 
 
 # --------------------------------------------------------------------------
@@ -696,6 +871,199 @@ def _show(backend: PrefixDelegationBackend, unit: str) -> dict[str, str]:
     )
 
 
+def observe_advertisements(
+    policy: Policy, backend: PrefixDelegationBackend
+) -> tuple[RouterAdvertisementStatus, ...]:
+    """Describe the exact applied policy against the worker journal and kernel."""
+    identities = {
+        subnet.device: subnet.interface
+        for association in policy.associations
+        for subnet in association.subnets
+    }
+    by_device = {item.device: item for item in policy.advertisements}
+    configured = [
+        by_device[device]
+        if device in by_device
+        else Advertisement(
+            identities[device],
+            device,
+            (),
+            None,
+            (),
+            (),
+        )
+        for device in policy.ra_devices
+    ]
+    try:
+        radvd = _show(backend, RA_SERVICE)
+        worker = _show(backend, RECONCILER_SERVICE)
+        state, recovered = pd_runtime.peek_state()
+        links = pd_runtime.link_snapshot()
+        routes = pd_runtime.route_snapshot(policy.device)
+        instant = pd_runtime.now()
+        announced = pd_runtime._announced(policy, state, links, routes, instant)
+        effective = pd_runtime.effective_ra(
+            policy, state, links, routes, announced, instant
+        )
+        key = pd_runtime.radvd_key(
+            announced,
+            list(effective.withdrawn),
+            policy,
+            routes.upstream_default,
+            effective,
+        )
+        supplied = (
+            not recovered
+            and state.ra is not None
+            and state.ra.key == key
+            and pd_runtime.radvd_config_matches(state.ra)
+            and _ra_loaded(state, radvd)
+        )
+        service = radvd.get("ActiveState", "unknown")
+        watchdog = worker.get("ActiveState", "unknown")
+        foreign = backend.competing_services(radvd=True, dhcpcd=False)
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        TypeError,
+        KeyError,
+        subprocess.SubprocessError,
+    ):
+        return tuple(
+            _ra_status(policy, item, "unknown", ("Native RA state unavailable",))
+            for item in configured
+        )
+
+    results = []
+    for item in configured:
+        warnings = list(foreign)
+        if watchdog != "active":
+            warnings.append(f"Reconciler {watchdog}")
+        static = {
+            entry.prefix.network
+            for entry in effective.static
+            if entry.device == item.device
+        }
+        prefixes = (
+            tuple(
+                PrefixAdvertisementStatus(
+                    prefix.network,
+                    prefix.on_link,
+                    prefix.autonomous,
+                    prefix.preferred,
+                    prefix.valid,
+                    "static",
+                    supplied and prefix.network in static,
+                )
+                for prefix in item.prefixes
+            )
+            + tuple(
+                PrefixAdvertisementStatus(
+                    network,
+                    True,
+                    True,
+                    pd_runtime.remaining(preferred, instant),
+                    pd_runtime.remaining(valid, instant),
+                    "delegated",
+                    supplied,
+                )
+                for device, network, preferred, valid in sorted(announced)
+                if device == item.device
+            )
+            + tuple(
+                PrefixAdvertisementStatus(
+                    prefix.network,
+                    prefix.on_link,
+                    prefix.autonomous,
+                    0,
+                    0,
+                    "withdrawn",
+                    supplied,
+                )
+                for prefix in effective.withdrawn
+                if prefix.device == item.device
+            )
+        )
+        if len(static) < len(item.prefixes):
+            warnings.append(
+                "Static prefix waiting for link, address, DAD or connected route"
+            )
+        if item.device in policy.ra and not any(
+            prefix.source == "delegated" for prefix in prefixes
+        ):
+            warnings.append("Awaiting a usable delegated prefix")
+        if item.router_lifetime not in (0, None) and not routes.forwarding:
+            warnings.append("Global IPv6 forwarding disabled")
+        if (
+            item.router_lifetime == "auto"
+            and not dict(effective.router_lifetimes)[item.device]
+        ):
+            warnings.append(
+                "No usable upstream route and advertised prefix combination"
+            )
+        status = _ra_status(policy, item, service, tuple(warnings))
+        if service in {"failed", "inactive"} or foreign:
+            phase = "degraded"
+        elif not supplied or warnings:
+            phase = "pending"
+        else:
+            phase = "configuration supplied"
+        results.append(
+            replace(
+                status,
+                state=phase,
+                prefixes=prefixes,
+                router_lifetime=dict(effective.router_lifetimes)[item.device]
+                if supplied
+                else None,
+                dns_supplied=supplied and item.device in effective.reachable_lans,
+            )
+        )
+    return tuple(results)
+
+
+def _ra_status(
+    policy: Policy, item: Advertisement, service: str, warnings: tuple[str, ...]
+) -> RouterAdvertisementStatus:
+    choice = item.router_lifetime
+    if choice is None:
+        router = (
+            "delegation and upstream default route"
+            if item.device in policy.ra
+            else "disabled"
+        )
+    elif choice == "auto":
+        router = "automatic"
+    elif choice == 0:
+        router = "disabled"
+    else:
+        router = f"explicit {choice}s"
+    return RouterAdvertisementStatus(
+        item.interface,
+        item.device,
+        service,
+        "unknown",
+        router,
+        None,
+        tuple(
+            PrefixAdvertisementStatus(
+                prefix.network,
+                prefix.on_link,
+                prefix.autonomous,
+                prefix.preferred,
+                prefix.valid,
+                "static",
+                False,
+            )
+            for prefix in item.prefixes
+        ),
+        AdvertisementDNS(tuple(map(IPv6Address, item.servers)), item.search_domains),
+        False,
+        warnings,
+    )
+
+
 def observe_policy(
     policy: Policy, backend: PrefixDelegationBackend
 ) -> DelegationStatus:
@@ -706,7 +1074,11 @@ def observe_policy(
     lifetimes and connected routes in the kernel, and against the prefixes in the
     radvd configuration that radvd has loaded.
     """
-    upstream, device, duid = policy.upstream, policy.device, policy.duid
+    upstream, device, duid = (
+        policy.upstream or "unknown",
+        policy.device or "unknown",
+        policy.duid or "unknown",
+    )
     try:
         client = _show(backend, SERVICE).get("ActiveState", "unknown")
         reconciler = _show(backend, RECONCILER_SERVICE).get("ActiveState", "unknown")
@@ -903,9 +1275,27 @@ def _ra_label(
         return "configuration pending (radvd has not loaded every prefix)"
     if state.ra.default_route != routes.upstream_default:
         return "configuration pending (default router advertisement out of date)"
-    default = (
-        "default router advertised"
-        if routes.upstream_default
-        else "not a default router: no upstream IPv6 default route"
+    configured_lifetimes = dict(state.ra.router_lifetimes)
+    delegated_lans = {device for device, _ in expected}
+    overridden = any(
+        item.device in delegated_lans and item.router_lifetime is not None
+        for item in policy.advertisements
     )
+    if not routes.forwarding:
+        default = "not a default router: IPv6 forwarding is disabled"
+    elif overridden and configured_lifetimes:
+        default_devices = sorted(
+            name for name in delegated_lans if configured_lifetimes.get(name, 0)
+        )
+        default = (
+            f"default router configured on {', '.join(default_devices)}"
+            if default_devices
+            else "no positive router lifetime under the applied RA policy"
+        )
+    else:
+        default = (
+            "default router advertised"
+            if routes.upstream_default
+            else "not a default router: no upstream IPv6 default route"
+        )
     return f"configured and loaded; {default}"

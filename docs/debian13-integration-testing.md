@@ -179,7 +179,7 @@ or silently test a remote branch. A local branch name or full commit SHA is also
 accepted. The source archive contains a revision record so guest `metadata.json`
 reports both commit and branch.
 
-`--reboot-scenarios` runs the Ethernet and DHCPv6-PD prepare/verify scenarios
+`--reboot-scenarios` runs the Ethernet, DHCPv6-PD and static RA prepare/verify scenarios
 after a successful standard campaign. The host runner checks the guest
 identity before rebooting and requires the kernel boot ID to change.
 Per-phase logs, JUnit XML and boot IDs are stored in the run directory.
@@ -344,3 +344,20 @@ tool. `tests/unit/test_network_vm_harness.py` runs it through the audited
 of benign utilities and tripwires for network-management commands. The guest
 runner `scripts/test-network-vm.sh` and the image preparation script are not
 on the sandbox's list and cannot be executed by a unit test.
+
+## Independent IPv6 Router Advertisements
+
+The independent RA tests write their owned artifacts to the production
+`/etc/systemd/network` directory **inside the disposable guest**. They use the
+same guest-local client and ISP namespaces as the PD campaign. The helper
+`tests/integration/ra_capture.py` solicits and decodes real ICMPv6 messages for
+router lifetimes, Prefix Information flags and lifetimes, RDNSS and DNSSL.
+
+The cases exercise static-only SLAAC with forwarding off, automatic default
+lifetime and WAN loss, radvd crash recovery, mixed ULA/PD and renumbering,
+static deprecation and removal, startup verification failure and applied
+artifact recovery, rollback, and a competing radvd process. The static-only
+reboot scenario checks the guest boot ID, stable applied revision, independent
+worker activation and received advertisements after recreating the guest-local
+LAN. Its prepare and verify logs, JUnit XML and boot IDs are in `reboot-ra/`
+under the run directory.

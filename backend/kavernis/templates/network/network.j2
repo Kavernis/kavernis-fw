@@ -16,8 +16,8 @@ KeepConfiguration=yes
 {% endif %}{% for vlan in vlans %}VLAN={{ vlan }}
 {% endfor %}{% if bridge is not none %}Bridge={{ bridge }}
 {% endif %}{% if pd_link %}DHCPPrefixDelegation=no
-IPv6SendRA=no
-IPv6Forwarding=yes
+{% endif %}{% if pd_link or ra_link %}IPv6SendRA=no
+{% endif %}{% if pd_link %}IPv6Forwarding=yes
 {% endif %}{% if pd_upstream %}
 [IPv6AcceptRA]
 DHCPv6Client=no

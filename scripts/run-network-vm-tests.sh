@@ -39,7 +39,7 @@ Options:
   --boot-timeout SECONDS  guest readiness timeout (default: 180)
   --ssh-timeout SECONDS   one SSH/SCP operation timeout (default: 15)
   --test-timeout SECONDS  guest pytest timeout (default: 900)
-  --reboot-scenarios      also run Ethernet and DHCPv6-PD reboot scenarios
+  --reboot-scenarios      also run Ethernet, DHCPv6-PD and RA reboot scenarios
   --keep-on-failure       retain the owned VM and overlay for investigation
   -h, --help              show this help
 
@@ -307,6 +307,10 @@ if ((run_result == 0)) && [[ $reboot_scenarios == true ]]; then
         || run_result=$?
     if ((run_result == 0)); then
         run_reboot_scenario pd KAVERNIS_PD_REBOOT_PHASE tests/integration/test_pd_reboot_vm.py \
+            || run_result=$?
+    fi
+    if ((run_result == 0)); then
+        run_reboot_scenario ra KAVERNIS_RA_REBOOT_PHASE tests/integration/test_ra_reboot_vm.py \
             || run_result=$?
     fi
 fi

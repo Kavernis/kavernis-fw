@@ -224,6 +224,20 @@
       "additionalProperties": false,
       "allOf": [
         {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "static"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "addresses"
+            ]
+          }
+        },
+        {
           "else": {
             "not": {
               "required": [
@@ -234,17 +248,12 @@
           "if": {
             "properties": {
               "mode": {
-                "const": "static"
+                "enum": [
+                  "static",
+                  "delegated"
+                ]
               }
-            },
-            "required": [
-              "mode"
-            ]
-          },
-          "then": {
-            "required": [
-              "addresses"
-            ]
+            }
           }
         },
         {
@@ -297,7 +306,10 @@
           "if": {
             "properties": {
               "mode": {
-                "const": "delegated"
+                "enum": [
+                  "static",
+                  "delegated"
+                ]
               }
             }
           }
@@ -335,9 +347,16 @@
           "type": "boolean"
         },
         "router_advertisements": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/$defs/RouterAdvertisementConfig"
+            }
+          ],
           "default": false,
-          "title": "Router Advertisements",
-          "type": "boolean"
+          "title": "Router Advertisements"
         }
       },
       "required": [
@@ -434,6 +453,123 @@
         "subnets"
       ],
       "title": "PrefixAssociationConfig",
+      "type": "object"
+    },
+    "RADNSConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "servers": {
+          "default": [],
+          "items": {
+            "format": "ipv6",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Servers",
+          "type": "array"
+        },
+        "search_domains": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Search Domains",
+          "type": "array"
+        }
+      },
+      "title": "RADNSConfig",
+      "type": "object"
+    },
+    "RAPrefixConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "format": "ipv6network",
+          "pattern": "^[^/%\\s]+/[0-9]+$",
+          "title": "Prefix",
+          "type": "string"
+        },
+        "on_link": {
+          "default": true,
+          "title": "On Link",
+          "type": "boolean"
+        },
+        "autonomous": {
+          "default": true,
+          "title": "Autonomous",
+          "type": "boolean"
+        },
+        "preferred_lifetime": {
+          "default": 3600,
+          "maximum": 4294967294,
+          "minimum": 0,
+          "title": "Preferred Lifetime",
+          "type": "integer"
+        },
+        "valid_lifetime": {
+          "default": 7200,
+          "maximum": 4294967294,
+          "minimum": 600,
+          "title": "Valid Lifetime",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "prefix"
+      ],
+      "title": "RAPrefixConfig",
+      "type": "object"
+    },
+    "RouterAdvertisementConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "prefixes": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/RAPrefixConfig"
+              },
+              "maxItems": 16,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prefixes"
+        },
+        "router_lifetime": {
+          "anyOf": [
+            {
+              "enum": [
+                0,
+                "auto"
+              ]
+            },
+            {
+              "maximum": 9000,
+              "minimum": 600,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Router Lifetime"
+        },
+        "dns": {
+          "$ref": "#/$defs/RADNSConfig"
+        }
+      },
+      "title": "RouterAdvertisementConfig",
       "type": "object"
     }
   },
